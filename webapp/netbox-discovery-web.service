@@ -1,0 +1,21 @@
+[Unit]
+Description=NetBox Discovery web app - team front end for the netbox-discovery scripts
+After=network.target
+
+[Service]
+Type=simple
+# Adjust the user and paths to your install.
+User=discovery
+WorkingDirectory=/opt/netbox-discovery/webapp
+ExecStart=/opt/netbox-discovery/webapp/.venv/bin/python /opt/netbox-discovery/webapp/app.py
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+# The app binds 127.0.0.1:8080 by default. Put it behind your reverse
+# proxy for TLS, or set NBW_HOST to the LAN address and drop TLS
+# certificates into webapp/tls/ (cert.pem + key.pem) for direct HTTPS.
+Environment=NBW_HOST=127.0.0.1
+Environment=NBW_PORT=8080
+
+[Install]
+WantedBy=multi-user.target

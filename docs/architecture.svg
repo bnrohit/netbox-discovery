@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="470" viewBox="0 0 920 470" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <rect width="920" height="470" fill="#ffffff"/>
+  <text x="460" y="30" text-anchor="middle" font-size="19" font-weight="bold" fill="#1f2937">NetBox Discovery — how it fits together</text>
+
+  <!-- Sources -->
+  <rect x="20" y="60" width="250" height="330" rx="8" fill="#eef4fb" stroke="#7aa2c9"/>
+  <text x="145" y="85" text-anchor="middle" font-size="14" font-weight="bold" fill="#1f2937">Evidence sources</text>
+  <g font-size="12.5" fill="#1f2937">
+    <rect x="40" y="100" width="210" height="38" rx="5" fill="#ffffff" stroke="#7aa2c9"/><text x="145" y="123" text-anchor="middle">Meraki Dashboard API</text>
+    <rect x="40" y="148" width="210" height="38" rx="5" fill="#ffffff" stroke="#7aa2c9"/><text x="145" y="171" text-anchor="middle">LibreNMS — FDB · ARP · LLDP/CDP</text>
+    <rect x="40" y="196" width="210" height="38" rx="5" fill="#ffffff" stroke="#7aa2c9"/><text x="145" y="219" text-anchor="middle">CUCM TFTP / CDP (phones)</text>
+    <rect x="40" y="244" width="210" height="38" rx="5" fill="#ffffff" stroke="#7aa2c9"/><text x="145" y="267" text-anchor="middle">nmap subnet sweeps</text>
+    <rect x="40" y="292" width="210" height="38" rx="5" fill="#ffffff" stroke="#7aa2c9"/><text x="145" y="315" text-anchor="middle">Device logins (SSH, 1 attempt)</text>
+    <rect x="40" y="340" width="210" height="38" rx="5" fill="#ffffff" stroke="#7aa2c9"/><text x="145" y="363" text-anchor="middle">NetBox snapshot files (offline)</text>
+  </g>
+
+  <!-- Middle -->
+  <rect x="330" y="60" width="260" height="330" rx="8" fill="#fdf3e3" stroke="#d3a24a"/>
+  <text x="460" y="85" text-anchor="middle" font-size="14" font-weight="bold" fill="#1f2937">Discovery engine</text>
+  <g font-size="12.5" fill="#1f2937">
+    <rect x="350" y="100" width="220" height="52" rx="5" fill="#ffffff" stroke="#d3a24a"/><text x="460" y="121" text-anchor="middle">Collectors (dry-run by default)</text><text x="460" y="139" text-anchor="middle" font-size="11.5">cameras · phones · speakers · Meraki</text>
+    <rect x="350" y="162" width="220" height="52" rx="5" fill="#ffffff" stroke="#d3a24a"/><text x="460" y="183" text-anchor="middle">Deep Scan pipeline</text><text x="460" y="201" text-anchor="middle" font-size="11.5">find → login → info, merged per device</text>
+    <rect x="350" y="224" width="220" height="52" rx="5" fill="#ffffff" stroke="#d3a24a"/><text x="460" y="245" text-anchor="middle">Proof rules</text><text x="460" y="263" text-anchor="middle" font-size="11.5">site proven · rack-first · edge-port cables</text>
+    <rect x="350" y="286" width="220" height="92" rx="5" fill="#ffffff" stroke="#d3a24a"/><text x="460" y="307" text-anchor="middle">Web app (Flask)</text><text x="460" y="327" text-anchor="middle" font-size="11.5">scans · reconciliation · conflicts</text><text x="460" y="343" text-anchor="middle" font-size="11.5">Changes tracking · field verification</text><text x="460" y="359" text-anchor="middle" font-size="11.5">Admin page · audit History</text>
+  </g>
+
+  <!-- NetBox + outputs -->
+  <rect x="650" y="60" width="250" height="150" rx="8" fill="#e9f7ee" stroke="#5da271"/>
+  <text x="775" y="85" text-anchor="middle" font-size="14" font-weight="bold" fill="#1f2937">NetBox — system of record</text>
+  <g font-size="12.5" fill="#1f2937">
+    <text x="775" y="115" text-anchor="middle">devices · sites · locations · racks</text>
+    <text x="775" y="137" text-anchor="middle">cables on proven edge ports only</text>
+    <text x="775" y="159" text-anchor="middle">merge-only writes (--apply / token)</text>
+    <text x="775" y="181" text-anchor="middle">rooms + closet photos live here</text>
+  </g>
+  <rect x="650" y="240" width="250" height="150" rx="8" fill="#f3eefb" stroke="#8f7ac9"/>
+  <text x="775" y="265" text-anchor="middle" font-size="14" font-weight="bold" fill="#1f2937">Outputs</text>
+  <g font-size="12.5" fill="#1f2937">
+    <text x="775" y="295" text-anchor="middle">Excel register — From NetBox</text>
+    <text x="775" y="317" text-anchor="middle">Excel register — Verified (live check</text>
+    <text x="775" y="333" text-anchor="middle">+ Differences from NetBox sheet)</text>
+    <text x="775" y="355" text-anchor="middle">MDF/IDF Overview in both modes</text>
+  </g>
+
+  <!-- Arrows -->
+  <g stroke="#4b5563" stroke-width="1.6" fill="none" marker-end="url(#arr)">
+    <path d="M270 225 L330 225"/>
+    <path d="M590 135 L650 135"/>
+    <path d="M590 320 L650 320"/>
+  </g>
+  <defs>
+    <marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0 0 L7 3 L0 6 Z" fill="#4b5563"/></marker>
+  </defs>
+  <text x="460" y="425" text-anchor="middle" font-size="12" fill="#4b5563">Every run is stored and diffed (Changes view). Blocked sources are shown as BLOCKED with the reason — never silently skipped.</text>
+  <text x="460" y="447" text-anchor="middle" font-size="12" fill="#4b5563">Secrets live only in a mode-600 .env and are never displayed, logged, or committed.</text>
+</svg>

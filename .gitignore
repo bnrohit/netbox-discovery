@@ -1,0 +1,26 @@
+# Secrets and local state - never commit these
+.env
+webapp/users.json
+webapp/secret_key.txt
+webapp/settings_meta.json
+webapp/INITIAL-CREDENTIALS.txt
+webapp/history.jsonl
+webapp/tls/
+webapp/uploads_tmp/
+
+# Runtime data and outputs
+data/
+logs/
+webapp/runs/
+webapp/downloads/
+*.xlsx
+*.jsonl
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# OS / editor
+.DS_Store
+*.swp
