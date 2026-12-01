@@ -29,6 +29,7 @@ from pathlib import Path
 import requests
 
 from netbox_common import norm_mac, load_dotenv
+from discovery_policy import site_networks, mapped_site
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_LNMS_URL = "https://librenms.example.com"
@@ -98,6 +99,8 @@ class LibreNMS:
         r = self.session.get(f"{self.url}/api/v0{path}",
                          headers={"X-Auth-Token": self.token},
                          verify=self.tls_verify, timeout=(10, 120), allow_redirects=False)
+        if 300 <= r.status_code < 400:
+            raise LibreNMSError("Unexpected API redirect; check LIBRENMS_URL")
         if r.status_code == 401:
             raise LibreNMSError("LibreNMS API returned 401 - LIBRENMS_API_TOKEN is wrong or missing.")
         r.raise_for_status()
@@ -304,6 +307,7 @@ class SiteResolver:
         self.nb = nb
         self.lnms = lnms
         self.slugs = set(nb.site_slugs())
+        self._site_networks = site_networks(self.slugs)
         self._octet_map = {}
         self._octet_site = {}
         from collections import Counter, defaultdict
@@ -348,6 +352,9 @@ class SiteResolver:
         return ""
 
     def from_ip(self, ip):
+        explicit = mapped_site(ip, self._site_networks)
+        if explicit or self._site_networks:
+            return explicit  # an explicit deployment map disables legacy inference
         parts = (ip or "").split(".")
         if len(parts) == 4 and parts[0] == "10":
             site = self._octet_site.get(parts[1], "")
