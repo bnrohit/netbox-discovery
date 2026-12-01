@@ -149,7 +149,9 @@ def xiq_evidence(rows, devices, mac_by_id, now):
         key = str(d["id"])
         if key in output:
             conflicted.add(key)
-        output[key] = {"connected": row.get("connected") is True,
+        if not isinstance(row.get("connected"), bool):
+            continue
+        output[key] = {"connected": row["connected"],
                        "firmware": str(row.get("software_version") or row.get("firmware_version") or ""),
                        "date": now.isoformat(timespec="seconds")}
     return {k: v for k, v in output.items() if k not in conflicted}
@@ -211,6 +213,7 @@ def collect(nb, evidence, cloud, now, max_age, recorded=False, poll_rows=()):
             mac_by_name[name].add(mac)
     names = Counter(str(d.get("name") or "").casefold() for d in nb.devices)
     ids = Counter(str(d.get("id")) for d in nb.devices)
+    serials = Counter(str(d.get("serial") or "").strip().upper() for d in nb.devices if d.get("serial"))
     mac_by_id = {str(d.get("id")): mac_by_name[d.get("name")] for d in nb.devices}
     cloud_by_id = xiq_evidence(cloud, nb.devices, mac_by_id, now)
     poll_by_id = librenms_evidence(poll_rows, nb.devices, now, max_age)
@@ -277,7 +280,9 @@ def collect(nb, evidence, cloud, now, max_age, recorded=False, poll_rows=()):
         if not site or site.casefold() in excluded_sites or kind == "excluded":
             group = "Excluded"
             row["reason"] = "Non-register role, passive item, missing or excluded site"
-        elif not d.get("name") or names[str(d.get("name") or "").casefold()] != 1 or ids[key] != 1 or key == "None":
+        elif (not d.get("name") or names[str(d.get("name") or "").casefold()] != 1 or ids[key] != 1 or key == "None"
+              or (d.get("serial") and serials[str(d["serial"]).strip().upper()] != 1)
+              or any(len(nb.mac_owners.get(m, ())) != 1 for m in macs)):
             group = "Needs review"
             row["reason"] = "Missing or ambiguous device identity"
         elif not recorded and removed:
@@ -321,6 +326,13 @@ def style(ws, headers, widths):
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = "1:2"
+    for row in ws.iter_rows(min_row=3):
+        for cell in row:
+            if cell.value is not None:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+        if headers == HEADERS and row[15].value is not None:
+            for col in (8, 9, 18):
+                ws.cell(row[0].row, col).number_format = '#,##0.0'
 
 
 def add_table(wb, title, rows, note):
@@ -342,6 +354,10 @@ def safe_sheet(wb, site):
         i += 1
         title = f"{base}-{i}"
     return title
+
+
+def included_count_hint(groups):
+    return len(groups["School"]) + len(groups["Access Points"])
 
 
 def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
@@ -376,7 +392,7 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
             closets[d["closet"]].append(d)
         subtotal_rows = []
         for closet in sorted(closets, key=closet_key):
-            ws.append(["== " + text(closet) + " =="])
+            ws.append(["Closet: " + text(closet)])
             section = ws.max_row
             ws.cell(section, 1).font = Font(bold=True, color="173B58")
             start = section + 1
@@ -384,7 +400,7 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
             for d in members:
                 ws.append(row_values(d))
             end = ws.max_row
-            ws.append(["== Closet total ==", len(members), None, None, None, None, None,
+            ws.append(["Closet total", len(members), None, None, None, None, None,
                        f"=SUM(H{start}:H{end})", f"=SUM(I{start}:I{end})"])
             subtotal = ws.max_row
             subtotal_rows.append(subtotal)
@@ -396,7 +412,7 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
             unknown = sum(d["max_power_w"] is None and not d["ups"] for d in members)
             capacities = [d["ups_capacity_w"] for d in members if d["ups"] and d["ups_capacity_w"] is not None]
             overview.append([text(site), text(closet), len(members), f"={quoted}H{subtotal}",
-                             f"={quoted}I{subtotal}", unknown, f'=IF(F{r}=0,E{r}*(1+$K$3),"")',
+                             f"={quoted}I{subtotal}", unknown, f'=IF(F{r}=0,E{r}*(1+$K$3),"")' if any(not d["ups"] for d in members) else None,
                              sum(capacities) if capacities and len(capacities) == sum(d["ups"] for d in members) else None,
                              "Review: redundancy/runtime/circuit/PoE; capacity not assumed additive" if capacities else "UPS rating unknown"])
         style(ws, HEADERS, WIDTHS)
@@ -416,6 +432,8 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
                         len(subtotals)])
     last = summary.max_row
     summary.append(["TOTAL", None] + [f"=SUM({get_column_letter(c)}3:{get_column_letter(c)}{last})" if last >= 3 else 0 for c in range(3, 13)])
+    summary.append(["E-Rate register total (closet gear + APs)", len(groups["School"]) + len(groups["Access Points"])])
+    summary.append(["Endpoint inventory (separate, not in E-Rate total)", len(groups["Endpoints"])])
     summary.append(["Raw NetBox population", len(nb.devices)])
     summary.append(["Excluded rows", len(groups["Excluded"])])
     summary.append(["Partition check", "PASS", "Every raw record assigned to exactly one population"])
@@ -423,6 +441,12 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
     summary.append(["UPS planning", "25% editable headroom; validate redundancy, runtime, circuit loading and PoE accounting before procurement."])
     style(summary, school_headers, [16, 33, 16, 13, 13, 18, 14, 16, 21, 21, 22, 14])
     style(overview, [], [16, 21, 15, 18, 18, 20, 20, 20, 65])
+    for row in overview.iter_rows(min_row=3, max_col=8):
+        for col in (4, 5, 7, 8):
+            row[col - 1].number_format = '#,##0.0'
+    for row in summary.iter_rows(min_row=3, max_row=last + 1, max_col=10):
+        for col in (9, 10):
+            row[col - 1].number_format = '#,##0.0'
     for group in ("Access Points", "Endpoints", "Not answering", "Removed", "Needs review", "Excluded"):
         add_table(wb, group, groups[group], group + " — separate from closet population")
     eol = [d for g in ("School", "Access Points", "Endpoints", "Not answering", "Needs review") for d in groups[g] if d["eol"]]
@@ -431,6 +455,8 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
     src.append(["Evidence and limitations"])
     src.append(["Source", "Status / note"])
     src.append(["NetBox", nb.mode + " — recorded identity and placement, not live proof"])
+    if not recorded and not included_count_hint(groups):
+        src.append(["Coverage warning", "No verified closet devices or APs. Configure current evidence sources; this is not a complete register."])
     src.append(["Generated UTC", now.isoformat(timespec="seconds")])
     for name, note in source_notes:
         src.append([text(name), text(note)])
@@ -442,13 +468,13 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
     tmp = out.with_suffix(".tmp.xlsx")
     wb.save(tmp)
     os.replace(tmp, out)
-    included_count = sum(len(groups[g]) for g in ("School", "Access Points", "Endpoints"))
+    included_count = sum(len(groups[g]) for g in ("School", "Access Points"))
     sidecar = {"register_schema": 1, "mode": "recorded" if recorded else "verified",
                "devices": included_count, "raw_devices": len(nb.devices), "site_sheets": len(site_refs),
                "closets": sum(len(x[1]) for x in site_refs.values()),
                "population": {g: len(groups[g]) for g in ("School", "Access Points", "Endpoints", "Not answering", "Removed", "Needs review", "Excluded")},
-               "names": [d.get("name") for g in ("School", "Access Points", "Endpoints") for d in groups[g]],
-               "per_role": dict(Counter(d.get("role") for g in ("School", "Access Points", "Endpoints") for d in groups[g]))}
+               "names": [d.get("name") for g in ("School", "Access Points") for d in groups[g]],
+               "per_role": dict(Counter(d.get("role") for g in ("School", "Access Points") for d in groups[g]))}
     Path(str(out) + ".json").write_text(json.dumps(sidecar, indent=2))
     return sidecar
 
