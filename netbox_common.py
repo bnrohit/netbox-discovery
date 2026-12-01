@@ -185,6 +185,9 @@ class NetBox:
                 "mfr": ((d.get("device_type") or {}).get("manufacturer") or {}).get("slug", ""),
                 "status": (d.get("status") or {}).get("value", ""),
                 "ip": ip,
+                "rack": (d.get("rack") or {}).get("name", ""),
+                "location": (d.get("location") or {}).get("name", ""),
+                "custom_fields": d.get("custom_fields") or {},
             })
         for m in self._api_get_all("/dcim/mac-addresses/"):
             obj = m.get("assigned_object") or {}
