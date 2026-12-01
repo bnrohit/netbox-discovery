@@ -1161,6 +1161,7 @@ def index():
     state = get_state()
     parts = [HEAD, topbar()]
     parts.append(snapshot_warning(state))
+    parts.append("<p class='small'>Review <a href='%s'>Coverage</a> for LibreNMS export age before applying collector changes.</p>" % url_for("coverage"))
     parts.append("<div class='card'><h2>Start here</h2><p>Find recorded devices, review evidence coverage and resolve conflicts before writing to NetBox.</p><p><a href='%s'>Inventory explorer</a> · <a href='%s'>Coverage</a> · <a href='%s'>Conflicts</a></p></div>" % (url_for("inventory"), url_for("coverage"), url_for("conflicts")))
     if tok:
         parts.append("<div class='banner ok'><b>Live mode.</b> A NetBox API "
@@ -1258,7 +1259,7 @@ def scan(collector):
 @app.route("/scan_all", methods=["POST"])
 @login_required
 def scan_all():
-    return _start_or_flash("scan", [key for key in COLLECTORS if key != "xiq" or env_value("XIQ_API_TOKEN")])
+    return _start_or_flash("scan", [key for key in COLLECTORS if (key != "xiq" or env_value("XIQ_API_TOKEN")) and (key != "meraki" or meraki_configured())])
 
 
 @app.route("/apply/<collector>", methods=["POST"])
