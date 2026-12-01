@@ -8,6 +8,14 @@ NetBox Discovery is a set of discovery collectors plus a small Flask web app tha
 
 > Screenshots: the UI is a set of server-rendered pages (Dashboard, Scan, Reconciliation, Conflicts, Coverage, LLDP map, nmap, Deep Scan, Excel, Verify rooms, Photos, Changes, History, Admin). See the architecture diagram above; a demo instance is the fastest way to see the pages themselves.
 
+## What is new in the accuracy and usability update
+
+- **Inventory explorer:** search recorded devices by name, IP, MAC, serial, model or feeding port; filter by site and role and browse 100 records at a time. Source and generation time are always visible. This view does not perform a live scan.
+- **Faster evidence lookup:** FDB and ARP indexes are built once per LibreNMS load, avoiding repeated full-table searches for every MAC. Duplicate sightings on the same port no longer produce a false edge-port tie.
+- **Review-first accuracy:** contradictory site, serial, MAC, name and ARP evidence is not silently treated as a confirmed identity. Existing primary IPs block a new device write. These checks do not replace manual reconciliation.
+- **Secure clients:** LibreNMS verifies TLS by default. For an internal CA, configure `LIBRENMS_CA_BUNDLE` with the path to a trusted PEM CA certificate. NetBox GET pagination cannot redirect credentials to a different origin; writes require explicit apply mode.
+- **Validation:** run `python -m unittest discover -s tests -v` after installing both requirements files. CI checks Python 3.11/3.12, dependency consistency and known vulnerabilities. Hardware/API integration still needs staging validation.
+
 ## Features
 
 - **Find → login → info pipeline (Deep Scan).** For a site or a subnet: devices are *found* (LLDP/CDP + nmap + API collectors), then the app *logs in* with the credential class that fits the device (Cisco IOS, legacy Cisco, Linux) — one attempt per device — and *pulls info* (hostname, model, serial, OS version, uptime). Everything merges into a single record per device. A device that refuses login stays in the results with the outcome stated; it is never dropped.
@@ -49,6 +57,8 @@ Discovery is only useful if the records are *right*. These rules are enforced ev
 - Network reachability from the app host to your switches/hosts for the login step
 
 ## Install
+
+For a quick environment check, run `python doctor.py` after cloning. It checks configuration presence, local runtime prerequisites and installed libraries without sending credentials, contacting network devices or modifying files.
 
 ```bash
 git clone https://github.com/bnrohit/netbox-discovery.git
