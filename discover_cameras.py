@@ -30,7 +30,7 @@ from netbox_common import (NetBox, RunBook, add_common_args, fail_and_exit,
                            fmt_mac, norm_mac, setup_logging)
 from librenms_common import LibreNMS, SiteResolver
 
-NON_CAMERA_PREFIXES = ("10.0.16.", "10.0.17.")  # EXAMPLE core/HQ ranges - set yours
+from discovery_policy import vlan, endpoint_ip, camera_exclusion, require_fresh_snapshot
 VRRP_MAC = "00005e000110"
 AIPHONE_OUI = "000baa"   # Aiphone door intercoms ride VLAN 16 - not cameras
 
@@ -52,6 +52,9 @@ def main():
     try:
         nb = NetBox(apply=args.apply, logger=log)
         lnms = LibreNMS(logger=log)
+        camera_vlan = vlan("CAMERA_VLAN", 16)
+        if args.apply:
+            require_fresh_snapshot(lnms, ("lnms_devices.json", "lnms_ports.json", "lnms_fdb.json", "lnms_arp.json", "lnms_links.json"))
     except Exception as e:
         fail_and_exit(log, str(e))
     if args.apply and nb.mode != "api":
@@ -65,11 +68,10 @@ def main():
     # address is on a camera subnet (third octet 16 - parse, never substring)
     macs = {}
     for r in lnms.fdb:
-        if int(r["vlan"]) == 16:
+        if str(r.get("vlan")) == str(camera_vlan):
             macs.setdefault(norm_mac(r["mac"]), {})
     for r in lnms.arp_rows:
-        parts = (r.get("ip") or "").split(".")
-        if len(parts) == 4 and parts[0] == "10" and parts[2] == "16":
+        if endpoint_ip(r.get("ip") or "", "camera"):
             macs.setdefault(norm_mac(r.get("mac")), {})
 
     for mac in sorted(macs):
@@ -77,25 +79,15 @@ def main():
             continue
         book.seen += 1
         ip = lnms.ip_for_mac(mac)
-        octets = ip.split(".") if ip else []
-        if len(octets) == 4 and tuple(octets[:3]) in (("10", "250", "16"), ("10", "250", "17"),
-                                                      ("10", "100", "16"), ("10", "100", "17")):
-            book.skipped.append((fmt_mac(mac), "NOC/CORE range - not a camera VLAN"))
-            continue
-        if mac[:6] == AIPHONE_OUI:
-            book.skipped.append((fmt_mac(mac), "Aiphone intercom - not a camera"))
-            continue
-        if len(octets) == 4 and octets[2] in ("16", "18") and octets[3] == "1":
-            book.skipped.append((fmt_mac(mac), "site gateway SVI address"))
-            continue
-        if len(octets) == 4 and octets[2] != "16":
-            book.skipped.append((fmt_mac(mac), f"ARP address {ip} is not on a camera VLAN"))
+        exclusion = camera_exclusion(ip)
+        if exclusion or mac[:6] == AIPHONE_OUI:
+            book.skipped.append((fmt_mac(mac), exclusion or "Aiphone intercom"))
             continue
         existing = nb.find_existing(mac=mac)
         if existing:
             book.existing += 1
             continue
-        edge, reason = lnms.edge_port(mac, vlan=16)
+        edge, reason = lnms.edge_port(mac, vlan=camera_vlan)
         link = lnms.link_on_port(edge[2], edge[3]) if edge else None
         lname = (link or {}).get("remote_hostname", "")
         lplat = (link or {}).get("remote_platform", "")
@@ -116,7 +108,7 @@ def main():
         else:
             name = f"{site.upper()}-CAM-{mac[-4:].upper()}"
         evidence = []
-        evidence.append("VLAN 16 FDB/ARP via LibreNMS")
+        evidence.append(f"VLAN {camera_vlan} FDB/ARP via LibreNMS")
         if edge:
             evidence.append(f"switch {edge[0]} port {edge[1]}")
         if ip:
