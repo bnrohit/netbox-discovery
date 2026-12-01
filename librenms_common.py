@@ -203,7 +203,7 @@ class LibreNMS:
     def fdb_sightings(self, mac, vlan=None):
         m = norm_mac(mac)
         return [r for r in self._fdb_by_mac.get(m, ())
-                and (vlan is None or int(r["vlan"]) == int(vlan))]
+                if vlan is None or str(r.get("vlan")) == str(vlan)]
 
     def link_on_port(self, device_id, port_id):
         return self._link_by_port.get((int(device_id), int(port_id)))
