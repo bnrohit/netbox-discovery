@@ -20,6 +20,10 @@ NetBox Discovery is a set of discovery collectors plus a small Flask web app tha
 - **Secure clients:** LibreNMS verifies TLS by default. For an internal CA, configure `LIBRENMS_CA_BUNDLE` with the path to a trusted PEM CA certificate. NetBox GET pagination cannot redirect credentials to a different origin; writes require explicit apply mode.
 - **Validation:** run `python -m unittest discover -s tests -v` after installing both requirements files. CI checks Python 3.11/3.12, dependency consistency and known vulnerabilities. Hardware/API integration still needs staging validation.
 
+## Releases
+
+See [CHANGELOG.md](CHANGELOG.md) for the v0.1.0 candidate. Maintainers can publish a tested release from Actions → Publish verified release on main. The workflow reruns tests and the dependency audit before creating the tag and release.
+
 ## Features
 
 - **ExtremeCloud IQ AP collector** — paginated AP enumeration, bounded retry for rate limits and transient HTTP errors, and merge-only creation of proven identities. Run `python discover_xiq.py` first (dry-run).
