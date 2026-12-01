@@ -14,7 +14,7 @@ How it works:
   * Most cameras are Verkada (cloud-managed, no SNMP, serial not on
     the wire) - records are deduped by MAC and named from the LLDP system
     name when known, else <SITE>-CAM-<last IP octet / MAC tail>.
-  * The headquarters/core ranges in NON_CAMERA_PREFIXES below are NOT
+  * The headquarters/core ranges in NON_CAMERA_PREFIXES configuration are NOT
     camera VLANs (SAN/iDRAC/infrastructure live there) and are excluded.
     Set NON_CAMERA_PREFIXES to your own core ranges.
 
@@ -118,7 +118,7 @@ def main():
             "site_slug": site, "serial": "", "mac": mac, "ip": ip,
             "comments": f"Added by discover_cameras.py {today}: " + "; ".join(evidence) + ".",
         }
-        if edge and nb.find_existing(name=edge[0]):
+        if edge and nb.find_existing(name=edge[0]) == edge[0]:
             cand["cable"] = (edge[0], edge[1])
         try:
             book.plan_or_create(nb, cand)
