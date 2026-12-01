@@ -247,6 +247,33 @@ def build_lldp():
 def excel_info(path):
     from openpyxl import load_workbook
     wb = load_workbook(path, read_only=True, data_only=True)
+    sidecar_path = Path(str(path) + ".json")
+    if sidecar_path.exists():
+        sidecar = json.loads(sidecar_path.read_text())
+        if sidecar.get("register_schema") == 1:
+            skip = {"Summary", "MDF-IDF Overview", "Endpoints", "Not answering", "Removed",
+                    "Needs review", "Excluded", "End of Life", "Sources"}
+            per_role = Counter()
+            per_role_names = defaultdict(list)
+            names = []
+            for ws in wb.worksheets:
+                if ws.title in skip:
+                    continue
+                for row in ws.iter_rows(min_row=3, values_only=True):
+                    if len(row) < 16 or not row[15]:
+                        continue
+                    names.append(str(row[0]))
+                    per_role[str(row[1])] += 1
+                    per_role_names[str(row[1])].append(str(row[0]))
+            sheets = wb.sheetnames
+            wb.close()
+            if len(names) != sidecar["devices"]:
+                raise ValueError("Register row count differs from generated metadata")
+            return {"file": str(path), "sheets": sheets,
+                    "site_sheets": sidecar["site_sheets"], "device_rows": len(names),
+                    "summary_total": sidecar["devices"], "per_role": dict(per_role),
+                    "names": sorted(names), "per_role_names": dict(per_role_names),
+                    "population": sidecar["population"]}
     skip = {"Summary", "MDF-IDF Overview", "Differences from NetBox",
             "Sources"}
     per_role = Counter()
