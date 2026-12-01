@@ -1353,10 +1353,10 @@ def job_page(job_id):
                                  s["already"], s["new"], s["skipped"],
                                  s["errors"]))
     if job["action"] in ("excel", "excel_verified") \
-            and job["status"] == "done" and job.get("devices") is not None:
+            and job["status"] == "done" and job.get("file") and job.get("devices") is not None:
         extra = ""
         if job["action"] == "excel_verified":
-            extra = " Differences from NetBox: %s." % job.get("differences")
+            extra = " Quarantine / review records: %s." % job.get("differences")
         parts.append("<div class='banner ok'>Workbook ready: %d devices, "
                      "%d site sheets.%s <a href='%s'><b>Download the Excel "
                      "file</b></a></div>"
@@ -1484,7 +1484,9 @@ def reconciliation():
                      % (esc(Path(info["file"]).name), info["device_rows"],
                         info["summary_total"]))
     parts.append("</table>")
-    if info:
+    if info and info.get("population"):
+        parts.append("<p class='small'>Curated register counts are intentionally different from raw NetBox totals. Population breakdown: %s.</p>" % esc("; ".join("%s: %s" % (k, v) for k, v in info["population"].items())))
+    elif info:
         only_nb = sorted(nb_names - xl_names)
         only_xl = sorted(xl_names - nb_names)
         if not only_nb and not only_xl and \
@@ -1509,8 +1511,7 @@ def reconciliation():
                      "info)</h2><p class='small'>Latest run %s, scope "
                      "%s %s, by %s: found %d devices, login attempted on "
                      "%d, logged in to %d. Those merged records feed the "
-                     "Changes diff and the Verified Excel's Deep Scan "
-                     "sheet.</p></div>"
+                     "Changes diff. The register uses current identity-matched evidence, not saved deep scan claims.</p></div>"
                      % (esc(r0["stored_at"]), esc(r0["scope_type"]),
                         esc(r0["scope_value"]), esc(r0.get("user", "")),
                         r0["found"], r0["attempted"], r0["logged_in"]))
@@ -1533,6 +1534,8 @@ def reconciliation():
             if key in ("meraki", "xiq"):
                 xl_count = sum(1 for n in xl_names
                                if n in {d["name"] for d in pop})
+            elif info.get("population"):
+                xl_count = "Separate endpoint sheet"
             else:
                 xl_count = info["per_role"].get(role_of[key], 0)
         parts.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
