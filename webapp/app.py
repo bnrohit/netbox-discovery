@@ -846,10 +846,24 @@ font-size:0.82em;border:1px solid #9db8cc;background:#eef3f7}
 .badge.live{background:#e2f4e5;border-color:#8fce9b}
 .badge.snap{background:#fff4d6;border-color:#e3c86b}
 .badge.blocked{background:#fde8e8;border-color:#e39a9a}
+/* Operator workspace */
+body{max-width:1440px;margin:1.5rem auto;padding:0 clamp(12px,3vw,36px);background:#edf2f7}
+.topbar{gap:16px;flex-wrap:wrap;background:#142c43;color:#fff;border-radius:16px;padding:18px;margin-bottom:18px}
+.topbar a{color:#b9e6ff}.topbar .small{color:#e0ecf5}.topbar h1{margin:0 0 10px;font-size:1.55rem}
+.nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.nav a{padding:4px 6px;border-radius:6px;text-decoration:none}.nav a:hover{background:#315069}
+.card{border-radius:14px;padding:16px 20px;box-shadow:0 3px 15px #172f4810}
+button,input,select{font:inherit}input,select{max-width:100%;border:1px solid #a9bacb;border-radius:8px}
+button{min-height:40px} :where(a,button,input,select):focus-visible{outline:3px solid #0284c7;outline-offset:3px}
+.inventory-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:12px 0}
+.inventory-metrics div{background:#f1f6fa;border:1px solid #d5e0ea;padding:15px;border-radius:12px}
+.inventory-metrics strong{display:block;font-size:1.65rem;color:#164e73}
+.table-wrap{overflow-x:auto}.inventory-filter{display:flex;align-items:end;gap:12px;flex-wrap:wrap}.inventory-filter label{display:grid;gap:5px}
+@media(max-width:650px){body{margin:8px auto}.topbar{padding:12px}.card{padding:12px}button{margin-bottom:5px}.inventory-filter label{width:100%}.inventory-filter input,.inventory-filter select{width:100%}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
 </style>
 """
 
-HEAD = ("<!doctype html><html><head><meta charset='utf-8'>"
+HEAD = ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<title>NetBox Discovery</title>" + CSS + "</head><body>")
 TAIL = "</body></html>"
 
@@ -858,11 +872,11 @@ def flashes_html():
     msgs = get_flashed_messages()
     if not msgs:
         return ""
-    return "".join("<div class='flash'>%s</div>" % m for m in msgs)
+    return "".join("<div class='flash'>%s</div>" % esc(m) for m in msgs)
 
 
 def topbar():
-    links = [("Home", "index"), ("Coverage", "coverage"),
+    links = [("Home", "index"), ("Inventory", "inventory"), ("Coverage", "coverage"),
              ("Reconciliation", "reconciliation"), ("Conflicts", "conflicts"),
              ("LLDP map", "lldp_page"), ("nmap", "nmap_page"),
              ("Device info", "device_info_page"),
@@ -877,7 +891,7 @@ def topbar():
             "<div class='nav'>%s</div></div>"
             "<div class='small'>Signed in as <b>%s</b><br>"
             "<a href='%s'>Change password</a> | <a href='%s'>Log out</a>"
-            "</div></div>" % (nav, session.get("user", ""),
+            "</div></div>" % (nav, esc(session.get("user", "")),
                               url_for("change_password"),
                               url_for("logout"))) + flashes_html()
 
@@ -885,7 +899,8 @@ def topbar():
 def esc(s):
     return (str(s if s is not None else "").replace("&", "&amp;")
             .replace("<", "&lt;").replace(">", "&gt;")
-            .replace('"', "&quot;"))
+            .replace('"', "&quot;").replace("'", "&#39;")
+            .replace("{", "&#123;").replace("}", "&#125;"))
 
 
 # ---------------------------------------------------------------------------
@@ -1137,6 +1152,7 @@ def index():
     tok = token_configured()
     state = get_state()
     parts = [HEAD, topbar()]
+    parts.append("<div class='card'><h2>Start here</h2><p>Find recorded devices, review evidence coverage and resolve conflicts before writing to NetBox.</p><p><a href='%s'>Inventory explorer</a> · <a href='%s'>Coverage</a> · <a href='%s'>Conflicts</a></p></div>" % (url_for("inventory"), url_for("coverage"), url_for("conflicts")))
     if tok:
         parts.append("<div class='banner ok'><b>Live mode.</b> A NetBox API "
                      "token is configured, so scans read live data and the "
@@ -1377,6 +1393,60 @@ def latest_workbook_info():
     if not files:
         return None
     return run_nbdata("excelinfo", str(files[-1]))
+
+
+@app.route("/inventory")
+@login_required
+def inventory():
+    """Search the existing read model, not the network. No mutations."""
+    state = get_state()
+    if not state:
+        return HEAD + topbar() + "<div class='banner bad'>Inventory source unavailable. Check Coverage and credentials.</div>" + TAIL
+    query = request.args.get("q", "")[:200].strip().casefold()
+    site = request.args.get("site", "")[:150]
+    role = request.args.get("role", "")[:150]
+    rows = state.get("devices", [])
+    def matches(d):
+        values = [d.get(k, "") for k in ("name", "site", "role", "type", "serial", "ip", "status")]
+        values.extend(d.get("macs") or [])
+        conn = d.get("conn") or {}
+        values.extend([conn.get("peer", ""), conn.get("peer_port", "")])
+        return (not site or d.get("site") == site) and (not role or d.get("role") == role) and (
+            not query or query in " ".join(str(v or "") for v in values).casefold())
+    filtered = sorted((d for d in rows if matches(d)), key=lambda d: (
+        d.get("site") or "", d.get("name") or "", str(d.get("id") or "")))
+    page_size = 100
+    page = request.args.get("page", 1, type=int) or 1
+    pages = max(1, (len(filtered) + page_size - 1) // page_size)
+    page = max(1, min(page, pages))
+    shown = filtered[(page - 1) * page_size:page * page_size]
+    def options(key, selected):
+        vals = sorted({d.get(key) for d in rows if d.get(key)})
+        return "<option value=''>All</option>" + "".join(
+            "<option value='%s'%s>%s</option>" % (esc(v), " selected" if v == selected else "", esc(v)) for v in vals)
+    parts = [HEAD, topbar(), "<div class='card'><h2>Inventory explorer</h2>",
+             "<p>Search names, IPs, MACs, serials, models and feeding switch ports. Read-only view of the recorded inventory.</p>",
+             "<p class='small'>Source: %s · generated %s. This is not proof of live reachability.</p>" % (esc(state.get("mode")), esc(state.get("generated_at"))),
+             "<div class='inventory-metrics'><div><strong>%d</strong>Recorded devices</div><div><strong>%d</strong>Matching devices</div><div><strong>%d</strong>Matching sites</div></div>" % (
+                 len(rows), len(filtered), len({d.get("site") for d in filtered if d.get("site")})),
+             "<form class='inventory-filter' method='get'><label>Search<input type='text' name='q' maxlength='200' value='%s'></label>" % esc(request.args.get("q", "")[:200]),
+             "<label>Site<select name='site'>%s</select></label><label>Role<select name='role'>%s</select></label>" % (options("site", site), options("role", role)),
+             "<button>Search</button><a href='%s'>Clear filters</a></form>" % url_for("inventory"),
+             "<p>Page %d of %d</p><div class='table-wrap'><table><thead><tr><th>Name</th><th>Site</th><th>Role / model</th><th>IP / MAC</th><th>Serial</th><th>Recorded connection</th></tr></thead><tbody>" % (page, pages)]
+    for d in shown:
+        conn = d.get("conn") or {}
+        values = [d.get("name"), d.get("site"), " / ".join(filter(None, [d.get("role"), d.get("type")])),
+                  " / ".join(filter(None, [d.get("ip"), ", ".join(d.get("macs") or [])])),
+                  d.get("serial"), " / ".join(filter(None, [conn.get("peer"), conn.get("peer_port")]))]
+        parts.append("<tr>" + "".join("<td>%s</td>" % esc(v or "—") for v in values) + "</tr>")
+    if not shown:
+        parts.append("<tr><td colspan='6'>No matching devices. Try clearing filters.</td></tr>")
+    parts.append("</tbody></table></div><p>")
+    for label, number in (("Previous", page - 1), ("Next", page + 1)):
+        if 1 <= number <= pages:
+            parts.append("<a href='%s'>%s</a> &nbsp;" % (esc(url_for("inventory", q=query, site=site, role=role, page=number)), label))
+    parts.extend(["</p></div>", TAIL])
+    return "".join(parts)
 
 
 @app.route("/reconciliation")
