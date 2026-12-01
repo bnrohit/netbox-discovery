@@ -45,7 +45,8 @@ from netbox_common import NetBox, fmt_mac, norm_mac, setup_logging  # noqa: E402
 from librenms_common import LibreNMS, SiteResolver  # noqa: E402
 import nbdata  # noqa: E402  (webapp/nbdata.py - shared state helpers)
 
-NON_CAMERA_PREFIXES = ("10.0.16.", "10.0.17.")  # EXAMPLE core/HQ ranges - set yours
+from discovery_policy import vlan, endpoint_ip, camera_exclusion, snapshot_report
+from discover_cameras import is_camera_link_name
 VRRP_MAC = "00005e000110"
 AIPHONE_OUI = "000baa"
 AXIS_AUDIO_OUIS = ("b8a44f", "e82725")
@@ -108,6 +109,12 @@ def main():
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     nb = NetBox(apply=False, logger=log)
     ln = LibreNMS(logger=log)
+    camera_vlan = vlan("CAMERA_VLAN", 16)
+    speaker_vlan = vlan("SPEAKER_VLAN", 18)
+    voice_vlan = vlan("VOICE_VLAN", 18)
+    snapshot_health = snapshot_report(ln.snapdir, ("lnms_devices.json", "lnms_ports.json", "lnms_fdb.json", "lnms_arp.json", "lnms_links.json")) if ln.mode == "snapshot" else {}
+    if any(v["status"] != "fresh" for v in snapshot_health.values()):
+        log.warning("Stale or missing LibreNMS exports: workbook evidence is not current")
     sites = SiteResolver(nb, ln)
     state = nbdata.build_state()
 
@@ -177,30 +184,26 @@ def main():
     # ---------------- cameras (VLAN 16 population) ----------------
     cam_macs = {}
     for r in ln.fdb:
-        if int(r["vlan"]) == 16:
+        if str(r.get("vlan")) == str(camera_vlan):
             cam_macs.setdefault(norm_mac(r["mac"]), {})
     for r in ln.arp_rows:
-        p = (r.get("ip") or "").split(".")
-        if len(p) == 4 and p[0] == "10" and p[2] == "16":
+        if endpoint_ip(r.get("ip") or "", "camera"):
             cam_macs.setdefault(norm_mac(r.get("mac")), {})
     for mac in sorted(cam_macs):
         if not mac or mac == VRRP_MAC:
             continue
         ip = ln.ip_for_mac(mac)
-        octs = ip.split(".") if ip else []
-        if len(octs) == 4 and (".".join(octs[:3]) + ".") in NON_CAMERA_PREFIXES:
+        if camera_exclusion(ip) or mac[:6] == AIPHONE_OUI:
             continue
-        if mac[:6] == AIPHONE_OUI:
-            continue
-        if len(octs) == 4 and octs[2] in ("16", "18") and octs[3] == "1":
-            continue
-        if len(octs) == 4 and octs[2] != "16":
-            continue
-        edge, _reason = ln.edge_port(mac, vlan=16)
+        edge, _reason = ln.edge_port(mac, vlan=camera_vlan)
         link = ln.link_on_port(edge[2], edge[3]) if edge else None
         lname = ((link or {}).get("remote_hostname") or "").split(".")[0]
+        if lname and not is_camera_link_name(lname, (link or {}).get("remote_platform")):
+            continue
         site = sites.resolve(edge[0] if edge else "", ip, mac=mac)
-        ev = ["VLAN 16 FDB/ARP via LibreNMS"]
+        ev = [f"VLAN {camera_vlan} FDB/ARP via LibreNMS"]
+        if snapshot_health:
+            ev.append("snapshot evidence; see Sources")
         if edge:
             ev.append("switch %s port %s" % (edge[0], edge[1]))
         if ip:
@@ -231,7 +234,7 @@ def main():
     checked = 0
     v18 = {}
     for r in ln.fdb:
-        if int(r["vlan"]) == 18:
+        if str(r.get("vlan")) == str(voice_vlan):
             v18.setdefault(norm_mac(r["mac"]), {})
     for mac in sorted(v18):
         if not mac or mac in phone_macs or mac[:6] in AXIS_AUDIO_OUIS:
@@ -253,7 +256,7 @@ def main():
                 break
         if not xml:
             continue
-        edge, _r = ln.edge_port(mac, vlan=18)
+        edge, _r = ln.edge_port(mac, vlan=voice_vlan)
         site = sites.resolve(edge[0] if edge else "", ip, mac=mac)
         register({"cls": "phones", "mac": mac, "ip": ip,
                   "name": "%s%s" % (kind, mac.upper()),
@@ -264,11 +267,10 @@ def main():
     # ---------------- speakers (Axis audio OUIs on VLAN 18) ----------------
     spk = {}
     for r in ln.fdb:
-        if int(r["vlan"]) == 18 and norm_mac(r["mac"])[:6] in AXIS_AUDIO_OUIS:
+        if str(r.get("vlan")) == str(speaker_vlan) and norm_mac(r["mac"])[:6] in AXIS_AUDIO_OUIS:
             spk.setdefault(norm_mac(r["mac"]), {})
     for r in ln.arp_rows:
-        p = (r.get("ip") or "").split(".")
-        if len(p) == 4 and p[2] == "18" and norm_mac(r.get("mac"))[:6] in AXIS_AUDIO_OUIS:
+        if endpoint_ip(r.get("ip") or "", "speaker") and norm_mac(r.get("mac"))[:6] in AXIS_AUDIO_OUIS:
             spk.setdefault(norm_mac(r.get("mac")), {})
     for mac in sorted(spk):
         ip = ln.ip_for_mac(mac)
@@ -277,7 +279,7 @@ def main():
         register({"cls": "speakers", "mac": mac, "ip": ip,
                   "name": "", "type": "Axis Network Speaker", "site": site,
                   "feed": edge[0] if edge else "", "port": edge[1] if edge else "",
-                  "evidence": ["Axis audio OUI on VLAN 18 via LibreNMS"]})
+                  "evidence": [f"Axis audio OUI on VLAN {speaker_vlan} via LibreNMS"]})
 
     # ---------------- nmap (live, local subnet) ----------------
     nmap_hosts = nmap_sweep(args.nmap_target)
@@ -392,13 +394,18 @@ def main():
          "-", "-", "API key not configured (Admin page) - Meraki fleet not live-checked."
          if not os.environ.get("MERAKI_API_KEY") else "Live Dashboard data."],
         ["ExtremeCloud IQ API", "BLOCKED", "-", "-",
-         "Developer token dead (standing gap) - AP fleet not live-checked via XIQ."],
+         "XIQ collector is separate; AP fleet not checked by this workbook."],
         ["NetBox (placement reference)", "FEEDING" if nb.mode == "api" else "SNAPSHOT",
          "live API" if nb.mode == "api" else "snapshot " + lt.get("nb_devices.jsonl", ""),
          "%d devices" % len(state["devices"]), "Rack-first placement reference."],
     ]
     for r in src_rows:
+        if r[0].startswith("LibreNMS"):
+            r[1] = "API" if ln.mode == "api" else "SNAPSHOT"
+            r[2] = "API response; poll age unknown" if ln.mode == "api" else r[2]
         src.append(r)
+    for name, info in snapshot_health.items():
+        src.append([name, info["status"].upper(), str(info["age_hours"]) + " hours" if info["age_hours"] is not None else "missing", "Export file age, not poll timestamp", "Refresh before relying on stale evidence"])
     for col, w in enumerate([34, 12, 24, 26, 70], start=1):
         src.column_dimensions[get_column_letter(col)].width = w
 
