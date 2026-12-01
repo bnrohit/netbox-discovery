@@ -44,7 +44,7 @@ def endpoint_ip(ip, kind):
 def camera_exclusion(ip):
     if not ip:
         return ""
-    if ip_in(ip, networks("NON_CAMERA_PREFIXES", "10.0.16.0/24,10.0.17.0/24")):
+    if ip_in(ip, networks("NON_CAMERA_PREFIXES", "10.0.16.0/24,10.0.17.0/24,10.100.16.0/24,10.100.17.0/24,10.250.16.0/24,10.250.17.0/24")):
         return "excluded non-camera CIDR"
     if not endpoint_ip(ip, "camera"):
         return "ARP address outside camera networks"
