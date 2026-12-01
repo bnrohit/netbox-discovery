@@ -24,6 +24,10 @@ NetBox Discovery is a set of discovery collectors plus a small Flask web app tha
 
 See [CHANGELOG.md](CHANGELOG.md) for the v0.1.0 candidate. Maintainers can publish a tested release from Actions → Publish verified release on main. The workflow reruns tests and the dependency audit before creating the tag and release.
 
+## E-Rate infrastructure register
+
+The Excel web page now uses an evidence-first, closet-grouped workbook with power, lifecycle, AP firmware, quarantine, and per-school/UPS planning totals. Read [the register configuration and verification guide](docs/ERATE_REGISTER.md). Raw NetBox and legacy endpoint exports remain separate CLI tools.
+
 ## Features
 
 - **ExtremeCloud IQ AP collector** — paginated AP enumeration, bounded retry for rate limits and transient HTTP errors, and merge-only creation of proven identities. Run `python discover_xiq.py` first (dry-run).
