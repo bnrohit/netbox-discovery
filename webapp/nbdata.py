@@ -23,6 +23,8 @@ SCRIPTS = HERE.parent                            # netbox-discovery/
 sys.path.insert(0, str(SCRIPTS))
 os.chdir(str(SCRIPTS))
 
+from discovery_policy import snapshot_report
+from librenms_common import SiteResolver
 from netbox_common import NetBox, fmt_mac, norm_mac  # noqa: E402
 
 DATA = SCRIPTS / "data"
@@ -34,7 +36,8 @@ HQ_SITE = os.environ.get("HQ_SITE_SLUG", "NOC").upper()
 
 
 def snap_time(name):
-    p = DATA / name
+    directory = os.environ.get("LIBRENMS_SNAPSHOT_DIR" if name.startswith("lnms_") else "NETBOX_SNAPSHOT_DIR", str(DATA))
+    p = Path(directory) / name
     if p.exists():
         return datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
     return ""
@@ -108,13 +111,14 @@ def build_state():
             "ups": is_ups(d),
         })
     o2s = octet_site_map(nb.devices)
+    resolver = SiteResolver(nb)
 
     # ---- conflicts (report only; nothing is ever auto-fixed) ----
     noc_school = []
     for d in devices:
         p = d["ip"].split(".")
-        if d["site"].upper() == HQ_SITE and len(p) == 4 and p[0] == "10":
-            mapped = o2s.get(p[1])
+        if d["site"].upper() == HQ_SITE and d["ip"]:
+            mapped = resolver.from_ip(d["ip"])
             if mapped and mapped.upper() != HQ_SITE:
                 noc_school.append({"name": d["name"], "ip": d["ip"],
                                    "filed_site": HQ_SITE, "address_site": mapped,
@@ -198,6 +202,8 @@ def build_state():
 
     return {
         "mode": nb.mode,
+        "snapshot_health": snapshot_report(nb.snapdir, ("nb_devices.jsonl", "nb_macs.jsonl", "nb_cableterms.jsonl", "nb_sites.jsonl")) if nb.mode == "snapshot" else {},
+        "configured_site_map": bool(resolver._site_networks),
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "snapshot_times": {f: snap_time(f) for f in
                            ("nb_devices.jsonl", "nb_macs.jsonl",
@@ -225,6 +231,7 @@ def build_lldp():
     rows = list(ln.lldp_neighbors())
     return {
         "mode": ln.mode,
+        "snapshot_health": snapshot_report(ln.snapdir, ("lnms_devices.json", "lnms_ports.json", "lnms_fdb.json", "lnms_arp.json", "lnms_links.json")) if ln.mode == "snapshot" else {},
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "snapshot_times": {f: snap_time(f) for f in
                            ("lnms_links.json", "lnms_devices.json",

@@ -34,13 +34,17 @@ def slugify(text):
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
-        nb = NetBox(apply=True)
+        if cmd not in {"set-location", "attach-photo", "photos"} or len(sys.argv) != (3 if cmd == "photos" else 4):
+            raise ValueError("Invalid field-verification command or argument count")
+        nb = NetBox(apply=cmd != "photos")
         if nb.mode != "api":
             print(json.dumps({"ok": False,
                               "error": "NetBox API token not configured"}))
             return 0
         if cmd == "set-location":
-            name, room = sys.argv[2], sys.argv[3]
+            name, room = sys.argv[2].strip(), sys.argv[3].strip()
+            if not name or not room or len(room) > 100:
+                raise ValueError("Device and valid room required")
             dev_id = nb._find_device_id(name)
             if not dev_id:
                 print(json.dumps({"ok": False,
@@ -50,6 +54,8 @@ def main():
             site_id = nb.site_id(site_slug)
             rows = nb._api_get_all("/dcim/locations/",
                                    {"name": room, "site_id": site_id})
+            if len(rows) > 1:
+                raise ValueError("Ambiguous room name; no changes made")
             if rows:
                 loc_id = rows[0]["id"]
             else:
@@ -74,7 +80,7 @@ def main():
                     files={"image": (os.path.basename(path), fh)},
                     data={"object_type": "dcim.device",
                           "object_id": str(dev_id),
-                          "name": os.path.basename(path)}, timeout=120)
+                          "name": os.path.basename(path)}, timeout=120, allow_redirects=False)
             if r.status_code not in (200, 201):
                 print(json.dumps({"ok": False,
                                   "error": "HTTP %d: %s"

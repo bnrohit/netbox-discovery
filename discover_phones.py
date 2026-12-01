@@ -32,6 +32,7 @@ import requests
 from netbox_common import (NetBox, RunBook, add_common_args, fail_and_exit,
                            fmt_mac, norm_mac, setup_logging)
 from librenms_common import LibreNMS, SiteResolver
+from discovery_policy import vlan, require_fresh_snapshot
 
 import os
 
@@ -96,6 +97,9 @@ def main():
     try:
         nb = NetBox(apply=args.apply, logger=log)
         lnms = LibreNMS(logger=log)
+        voice_vlan = vlan("VOICE_VLAN", 18)
+        if args.apply:
+            require_fresh_snapshot(lnms, ("lnms_devices.json", "lnms_ports.json", "lnms_fdb.json", "lnms_arp.json", "lnms_links.json"))
     except Exception as e:
         fail_and_exit(log, str(e))
     if args.apply and nb.mode != "api":
@@ -125,7 +129,7 @@ def main():
                  switch=ph["switch"], ifname=ph["ifname"], via="CDP")
 
     # source 2: VLAN 18 FDB MACs unknown to NetBox - TFTP verifies them
-    fdb18 = {norm_mac(r["mac"]) for r in lnms.fdb if int(r["vlan"]) == 18}
+    fdb18 = {norm_mac(r["mac"]) for r in lnms.fdb if str(r.get("vlan")) == str(voice_vlan)}
     for mac in sorted(fdb18):
         if not mac or mac in cands or mac[:6] in AXIS_AUDIO_OUIS:
             continue
@@ -158,8 +162,8 @@ def main():
         dns, fam = parse_config(xml)
         model = model_from(c["platform"], fam, c["kind"])
         switch, ifname = c["switch"], c["ifname"]
+        edge, _r = lnms.edge_port(mac, vlan=voice_vlan)
         if not switch:
-            edge, _r = lnms.edge_port(mac, vlan=18)
             if edge:
                 switch, ifname = edge[0], edge[1]
         site = sites.resolve(switch, ip, mac=mac)
@@ -179,7 +183,7 @@ def main():
             "site_slug": site, "serial": "", "mac": mac, "ip": ip,
             "comments": f"Added by discover_phones.py {today}: Cisco IP phone; " + "; ".join(evidence) + ".",
         }
-        if switch and nb.find_existing(name=switch):
+        if edge and (switch, ifname) == edge[:2] and nb.find_existing(name=switch) == switch:
             cand["cable"] = (switch, ifname)
         try:
             book.plan_or_create(nb, cand)

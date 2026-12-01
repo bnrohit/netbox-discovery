@@ -23,6 +23,7 @@ from datetime import date
 from netbox_common import (NetBox, RunBook, add_common_args, fail_and_exit,
                            fmt_mac, norm_mac, setup_logging)
 from librenms_common import LibreNMS, SiteResolver
+from discovery_policy import vlan, endpoint_ip, require_fresh_snapshot
 
 AXIS_AUDIO_OUIS = ("b8a44f", "e82725")
 MODEL_MAP = (
@@ -50,6 +51,9 @@ def main():
     try:
         nb = NetBox(apply=args.apply, logger=log)
         lnms = LibreNMS(logger=log)
+        speaker_vlan = vlan("SPEAKER_VLAN", 18)
+        if args.apply:
+            require_fresh_snapshot(lnms, ("lnms_devices.json", "lnms_ports.json", "lnms_fdb.json", "lnms_arp.json", "lnms_links.json"))
     except Exception as e:
         fail_and_exit(log, str(e))
     if args.apply and nb.mode != "api":
@@ -63,17 +67,19 @@ def main():
     macs = set()
     for r in lnms.fdb:
         m = norm_mac(r["mac"])
-        if int(r["vlan"]) == 18 and m[:6] in AXIS_AUDIO_OUIS:
+        if str(r.get("vlan")) == str(speaker_vlan) and m[:6] in AXIS_AUDIO_OUIS:
             macs.add(m)
     for r in lnms.arp_rows:
         m = norm_mac(r.get("mac"))
-        if ".18." in (r.get("ip") or "") and m[:6] in AXIS_AUDIO_OUIS:
+        if endpoint_ip(r.get("ip") or "", "speaker") and m[:6] in AXIS_AUDIO_OUIS:
             macs.add(m)
     # LLDP-named Axis audio endpoints: join the neighbor record to the MAC
     # learned on the same switch port
     link_info = {}   # mac -> (remote_hostname, remote_platform, switch, ifname)
     fdb_by_port = {}
     for r in lnms.fdb:
+        if str(r.get("vlan")) != str(speaker_vlan):
+            continue
         fdb_by_port.setdefault((int(r["device_id"]), int(r["port_id"])), set()).add(norm_mac(r["mac"]))
     for lk in lnms.lldp_neighbors():
         text = f"{lk['remote_hostname']} {lk['remote_platform']}".upper()
@@ -93,7 +99,7 @@ def main():
             continue
         ip = lnms.ip_for_mac(mac)
         info = link_info.get(mac)
-        edge, _reason = lnms.edge_port(mac, vlan=18)
+        edge, _reason = lnms.edge_port(mac, vlan=speaker_vlan)
         switch = info[2] if info else (edge[0] if edge else "")
         ifname = info[3] if info else (edge[1] if edge else "")
         site = sites.resolve(switch, ip, mac=mac)
@@ -108,7 +114,7 @@ def main():
             name = f"{site.upper()}-SPK-{mac[-4:].upper()}"
         else:
             name = f"{site.upper()}-SPK-{mac[-4:].upper()}"
-        evidence = ["Axis audio OUI on VLAN 18 via LibreNMS"]
+        evidence = [f"Axis audio OUI on VLAN {speaker_vlan} via LibreNMS"]
         if switch:
             evidence.append(f"switch {switch} port {ifname}")
         if ip:
@@ -118,7 +124,7 @@ def main():
             "site_slug": site, "serial": "", "mac": mac, "ip": ip,
             "comments": f"Added by discover_speakers.py {today}: " + "; ".join(evidence) + ".",
         }
-        if switch and nb.find_existing(name=switch):
+        if edge and (switch, ifname) == edge[:2] and nb.find_existing(name=switch) == switch:
             cand["cable"] = (switch, ifname)
         try:
             book.plan_or_create(nb, cand)
