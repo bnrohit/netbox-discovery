@@ -619,21 +619,23 @@ def job_main(job):
             stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
             job["file"] = "netbox-register-%s.xlsx" % stamp
             out = DOWNLOADS / job["file"]
-            run_one(job, None, [str(SCRIPTS_PY), "netbox_to_excel.py",
-                                "--output", str(out)])
-            # Mode 1 post-step: MDF-IDF Overview sheet (pure NetBox data)
-            run_one(job, None, [str(SCRIPTS_PY),
-                                str(BASE / "excel_merge.py"), str(out)])
+            rc = run_one(job, None, [str(SCRIPTS_PY), "erate_register.py",
+                                     "--recorded", "--output", str(out)])
+            if rc != 0:
+                raise RuntimeError("Recorded register generation failed")
             sidecar = Path(str(out) + ".json")
             if sidecar.exists():
                 job["overview"] = json.loads(sidecar.read_text())
+                job["devices"] = job["overview"].get("devices")
+                job["sheets"] = job["overview"].get("site_sheets")
         elif job["action"] == "excel_verified":
             stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
             job["file"] = "netbox-register-verified-%s.xlsx" % stamp
             out = DOWNLOADS / job["file"]
-            run_one(job, None, [str(SCRIPTS_PY),
-                                str(BASE / "excel_verified.py"),
-                                "--output", str(out)])
+            rc = run_one(job, None, [str(SCRIPTS_PY), "erate_register.py",
+                                     "--output", str(out)])
+            if rc != 0:
+                raise RuntimeError("Verified register generation failed")
             sidecar = Path(str(out) + ".json")
             if sidecar.exists():
                 job["overview"] = json.loads(sidecar.read_text())
@@ -659,6 +661,9 @@ def job_main(job):
                                   "known": known})
     except Exception as e:  # never leave the lock held
         job["lines"].append("ERROR in web app runner: %s" % e)
+        job["exit_codes"][job["action"]] = 1
+        if job["action"] in ("excel", "excel_verified"):
+            job["file"] = None
     job["duration_s"] = round(time.time() - started, 1)
     job["status"] = "done"
     job["finished_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1291,17 +1296,13 @@ def excel_page():
             "<form method='post' action='%s'>"
             "<button type='submit'>Generate - From NetBox</button></form>"
             "<p class='small'>Built purely from NetBox as it stands right "
-            "now: Summary, one sheet per site, and the MDF-IDF Overview. "
-            "Fast. Shows what is RECORDED.</p></div>"
+            "now: Summary, closet-grouped school sheets, APs, endpoints and the MDF-IDF Overview. "
+            "Fast. Shows what is RECORDED, not live verified. Passive items and test sites are separated; closet pages contain closet gear only.</p></div>"
             "<div class='card'><h2>Mode 2 - Verified (live check)</h2>"
             "<form method='post' action='%s'>"
             "<button type='submit'>Generate - Verified live check</button>"
             "</form>"
-            "<p class='small'>A fresh live pass (collectors + LLDP/CDP "
-            "placement + nmap evidence) builds the workbook from what is "
-            "actually on the wire, with a <b>Differences from NetBox</b> "
-            "sheet as the work list. Takes longer - it is a real scan "
-            "run.</p></div>" % (url_for("excel"), url_for("excel_verified"))
+            "<p class='small'>The E-Rate register uses fresh identity-matched LibreNMS poll evidence, XIQ AP connection status and optional curated observations. Unknowns, not-answering and removed records stay separate. Includes closet power and UPS planning; no network scans or writes. Coverage depends on configured sources.</p></div>" % (url_for("excel"), url_for("excel_verified"))
             + TAIL)
     return render_template_string(body)
 
