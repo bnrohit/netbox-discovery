@@ -83,21 +83,10 @@ def octet_site_map(devices):
 def build_state():
     nb = NetBox(apply=False)
     macs_by_name = defaultdict(list)
-    # Prefer the RAW snapshot MAC table: NetBox.by_mac collapses a MAC that
-    # sits on two devices down to one owner, which would hide exactly the
-    # duplicate-MAC conflicts this service exists to surface.
-    raw_mac_file = DATA / "nb_macs.jsonl"
-    name_by_id = {d.get("id"): d.get("name") for d in nb.devices}
-    if raw_mac_file.exists():
-        for line in raw_mac_file.read_text().splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            nm = name_by_id.get(row.get("device_id"))
-            if nm and row.get("mac"):
-                macs_by_name[nm].append(fmt_mac(row["mac"]))
-    else:
-        for mac, devname in nb.by_mac.items():
+    # Use the selected source, preserving all known MAC owners.
+    # Never combine current API data with an older snapshot.
+    for mac, owners in nb.mac_owners.items():
+        for devname in owners:
             macs_by_name[devname].append(fmt_mac(mac))
     conn = {}
     for d in nb.devices:
@@ -156,12 +145,15 @@ def build_state():
                 or "MDF" in d["name"].upper():
             anchors.setdefault((d["site"], d["name"]), d)
     members = defaultdict(list)
+    anchor_names = defaultdict(list)
+    for key in anchors:
+        anchor_names[key[1]].append(key)
     for d in devices:
         if d["conn"]:
-            for (site, aname) in anchors:
-                if aname == d["conn"]["peer"]:
-                    members[(site, aname)].append(d)
-                    break
+            candidates = anchor_names.get(d["conn"]["peer"], [])
+            same_site = [key for key in candidates if key[0] == d["site"]]
+            if len(same_site) == 1:
+                members[same_site[0]].append(d)
     groups = {}
     for (site, aname), anchor in anchors.items():
         stem = closet_stem(aname)

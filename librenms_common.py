@@ -28,7 +28,7 @@ from pathlib import Path
 
 import requests
 
-from netbox_common import norm_mac
+from netbox_common import norm_mac, load_dotenv
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_LNMS_URL = "https://librenms.example.com"
@@ -47,7 +47,10 @@ class LibreNMSError(Exception):
 
 class LibreNMS:
     def __init__(self, logger=None):
+        load_dotenv()
         self.log = logger or logging.getLogger("librenms")
+        self.session = requests.Session()
+        self.tls_verify = os.environ.get("LIBRENMS_CA_BUNDLE") or True
         self.url = os.environ.get("LIBRENMS_URL", DEFAULT_LNMS_URL).rstrip("/")
         self.token = os.environ.get("LIBRENMS_API_TOKEN", "").strip()
         self.snapdir = Path(os.environ.get("LIBRENMS_SNAPSHOT_DIR", HERE / "data"))
@@ -92,9 +95,9 @@ class LibreNMS:
             "Refresh the snapshots or set a token (see README).")
 
     def _api_get(self, path):
-        r = requests.get(f"{self.url}/api/v0{path}",
+        r = self.session.get(f"{self.url}/api/v0{path}",
                          headers={"X-Auth-Token": self.token},
-                         verify=False, timeout=120)
+                         verify=self.tls_verify, timeout=(10, 120), allow_redirects=False)
         if r.status_code == 401:
             raise LibreNMSError("LibreNMS API returned 401 - LIBRENMS_API_TOKEN is wrong or missing.")
         r.raise_for_status()
@@ -131,16 +134,27 @@ class LibreNMS:
             self.log.warning("LibreNMS API: no ARP resource; IP assignment will be partial.")
 
     def _build_indexes(self):
+        self._arp_reporters = {}
+        ip_sets = {}
         for r in self.arp_rows:
             m = norm_mac(r.get("mac"))
-            if m and m not in self.arp:
-                self.arp[m] = r.get("ip", "")
+            if m:
+                if r.get("ip"):
+                    ip_sets.setdefault(m, set()).add(r["ip"])
+                reporter = self.device_name(r.get("device_id", 0))
+                if reporter:
+                    self._arp_reporters.setdefault(m, set()).add(reporter)
+        self.arp = {m: next(iter(ips)) for m, ips in ip_sets.items() if len(ips) == 1}
+        self._fdb_by_mac = {}
         # port load = distinct MACs learned on the port (across snapshot FDB)
         self._port_load = {}
         seen = {}
         for r in self.fdb:
             key = int(r["port_id"])
-            seen.setdefault(key, set()).add(norm_mac(r["mac"]))
+            mac = norm_mac(r.get("mac"))
+            if mac:
+                seen.setdefault(key, set()).add(mac)
+                self._fdb_by_mac.setdefault(mac, []).append(r)
         self._port_load = {k: len(v) for k, v in seen.items()}
         # infrastructure (link) ports: local port whose link neighbor is a switch/router
         self._infra_ports = set()
@@ -150,7 +164,7 @@ class LibreNMS:
             self._link_by_port[key] = lk
             plat = (lk.get("remote_platform") or "")
             rhost = (lk.get("remote_hostname") or "")
-            if any(h in plat for h in INFRA_HINTS) or self._hostname_is_switch(rhost):
+            if any(h.lower() in plat.lower() for h in INFRA_HINTS) or self._hostname_is_switch(rhost):
                 self._infra_ports.add(key)
 
     def _hostname_is_switch(self, hostname):
@@ -183,15 +197,13 @@ class LibreNMS:
         """Name of the LibreNMS device (usually the site's L3 switch) that
         reported this MAC's ARP entry - its hostname carries the site code."""
         m = norm_mac(mac)
-        for r in self.arp_rows:
-            if norm_mac(r.get("mac")) == m:
-                return self.device_name(r.get("device_id", 0))
-        return 
+        reporters = self._arp_reporters.get(m, set())
+        return next(iter(reporters)) if len(reporters) == 1 else ""
 
     def fdb_sightings(self, mac, vlan=None):
         m = norm_mac(mac)
-        return [r for r in self.fdb if norm_mac(r["mac"]) == m
-                and (vlan is None or int(r["vlan"]) == int(vlan))]
+        return [r for r in self._fdb_by_mac.get(m, ())
+                if vlan is None or str(r.get("vlan")) == str(vlan)]
 
     def link_on_port(self, device_id, port_id):
         return self._link_by_port.get((int(device_id), int(port_id)))
@@ -209,9 +221,13 @@ class LibreNMS:
         if not sightings:
             return None, "no FDB sighting"
         cands = []
+        seen_ports = set()
         for r in sightings:
             key = (int(r["device_id"]), int(r["port_id"]))
-            if key in self._infra_ports:
+            if key in seen_ports or key in self._infra_ports:
+                continue
+            seen_ports.add(key)
+            if not self.device_name(key[0]) or not self.port_name(key[1]):
                 continue
             if self.port_name(int(r["port_id"])).lower().startswith(("po", "port-channel")):
                 continue  # port-channels are never edge ports
@@ -302,7 +318,7 @@ class SiteResolver:
                     votes[(parts[1], parts[2])][d.get("site", "")] += 1
         for key, counter in votes.items():
             site, n = counter.most_common(1)[0]
-            if site and n >= 3:
+            if site and n >= 3 and n >= 0.6 * sum(counter.values()):
                 self._octet_map[key] = site
         for octet, counter in octet_votes.items():
             site, n = counter.most_common(1)[0]
@@ -342,7 +358,11 @@ class SiteResolver:
         return ""
 
     def resolve(self, switch_name="", ip="", mac=""):
-        site = self.from_switch(switch_name) or self.from_ip(ip)
+        switch_site = self.from_switch(switch_name)
+        ip_site = self.from_ip(ip)
+        if switch_site and ip_site and switch_site != ip_site:
+            return ""  # contradictory evidence requires human review
+        site = switch_site or ip_site
         if not site and mac and self.lnms is not None:
             # last resort: the switch that reported the ARP entry is the
             # site's own L3 switch - its name carries the site code

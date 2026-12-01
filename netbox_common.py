@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import sys
+from urllib.parse import urljoin, urlsplit
 from pathlib import Path
 
 import requests
@@ -125,6 +126,7 @@ class NetBox:
         self.devices = []            # list of dicts: name, serial, site, role, type, mfr, status, ip
         self.by_serial = {}
         self.by_mac = {}
+        self.mac_owners = {}
         self.by_name = {}
         self.by_ip = {}
         self.sites = []              # list of dicts: id, name, slug
@@ -144,8 +146,19 @@ class NetBox:
         out, url = [], f"{self.url}/api{path}"
         params = dict(params or {})
         params.setdefault("limit", 200)
+        seen = set()
+        base = urlsplit(self.url)
         while url:
-            r = self.session.get(url, params=params, timeout=60)
+            url = urljoin(self.url + "/", url)
+            parsed = urlsplit(url)
+            if (parsed.scheme, parsed.netloc) != (base.scheme, base.netloc):
+                raise NetBoxError("Refusing cross-origin NetBox pagination")
+            if url in seen:
+                raise NetBoxError("NetBox pagination loop detected")
+            seen.add(url)
+            r = self.session.get(url, params=params, timeout=(10, 60), allow_redirects=False)
+            if 300 <= r.status_code < 400:
+                raise NetBoxError("Unexpected NetBox API redirect; check NETBOX_URL")
             if r.status_code == 403:
                 raise NetBoxError(
                     "NetBox API returned 403 - the token is missing or has no "
@@ -178,7 +191,7 @@ class NetBox:
             # mac-addresses list does not embed the parent device; resolve via interface
             self.by_mac.setdefault(norm_mac(m.get("mac_address")), None)
             if obj.get("device"):
-                self.by_mac[norm_mac(m.get("mac_address"))] = obj["device"].get("name", "")
+                self._record_mac(m.get("mac_address"), obj["device"].get("name", ""))
         self._index_devices()
         # connections (interface-to-interface cables only)
         for c in self._api_get_all("/dcim/cables/"):
@@ -214,7 +227,7 @@ class NetBox:
                 row = json.loads(line)
                 nm = name_by_id.get(row.get("device_id"))
                 if nm:
-                    self.by_mac[norm_mac(row.get("mac"))] = nm
+                    self._record_mac(row.get("mac"), nm)
         site_file = self.snapdir / "nb_sites.jsonl"
         if site_file.exists():
             for line in site_file.read_text().splitlines():
@@ -241,14 +254,33 @@ class NetBox:
                     self.connections.setdefault(d2.lower(), []).append((d1, i1, i2))
         self._index_devices()
 
+    def _record_mac(self, mac, name):
+        key = norm_mac(mac)
+        if key and name:
+            self.mac_owners.setdefault(key, set()).add(name)
+            self.by_mac[key] = name
+
     def _index_devices(self):
+        self._device_sites = {}
+        self.identity_conflicts = set()
+        owners = {}
         for d in self.devices:
+            name = (d.get("name") or "").strip()
+            for kind, value in (("serial", (d.get("serial") or "").strip().upper()),
+                                ("name", name.lower()),
+                                ("ip", (d.get("ip") or "").split("/")[0])):
+                if value:
+                    owners.setdefault((kind, value), []).append(name)
+            if name:
+                self._device_sites.setdefault(name.lower(), set()).add(d.get("site", ""))
             if d.get("serial"):
                 self.by_serial[d["serial"].strip().upper()] = d["name"]
             if d.get("name"):
                 self.by_name[d["name"].strip().lower()] = d["name"]
             if d.get("ip"):
                 self.by_ip[d["ip"].split("/")[0]] = d["name"]
+        self.identity_conflicts = {key for key, names in owners.items() if len(names) > 1}
+        self.identity_conflicts.update(("mac", key) for key, names in self.mac_owners.items() if len(names) > 1)
         # in API mode by_mac values may be None placeholders; drop those
         self.by_mac = {k: v for k, v in self.by_mac.items() if k and v}
 
@@ -259,20 +291,25 @@ class NetBox:
 
     def find_existing(self, serial=None, mac=None, name=None):
         """Return the NetBox device name if this device is already known."""
-        if serial and serial.strip().upper() in self.by_serial:
-            return self.by_serial[serial.strip().upper()]
-        m = norm_mac(mac)
-        if m and m in self.by_mac:
-            return self.by_mac[m]
-        if name and name.strip().lower() in self.by_name:
-            return self.by_name[name.strip().lower()]
-        return None
+        matches = set()
+        for kind, key, index in (
+            ("serial", (serial or "").strip().upper(), self.by_serial),
+            ("mac", norm_mac(mac), self.by_mac),
+            ("name", (name or "").strip().lower(), self.by_name),
+        ):
+            if key and key in index:
+                matches.add(index[key])
+            if key and (kind, key) in self.identity_conflicts:
+                self.log.warning("Ambiguous %s identity; candidate is not safe to add", kind)
+                return "[ambiguous identity — review conflicts]"
+        if len(matches) > 1:
+            self.log.warning("Conflicting identity evidence; candidate is not safe to add")
+            return "[conflicting identity — review conflicts]"
+        return next(iter(matches)) if matches else None
 
     def device_site(self, name):
-        for d in self.devices:
-            if (d.get("name") or "").lower() == (name or "").lower():
-                return d.get("site", "")
-        return ""
+        sites = self._device_sites.get((name or "").strip().lower(), set())
+        return next(iter(sites)) if len(sites) == 1 else ""
 
     def connection_for(self, name):
         """Existing cabled connection(s) for a device: [(peer_dev, peer_if, my_if)]"""
@@ -284,6 +321,8 @@ class NetBox:
         if kind in self._resolver_cache:
             return self._resolver_cache[kind]
         rows = self._api_get_all(path, params)
+        if len(rows) > 1:
+            raise NetBoxError(f"Ambiguous {label}: multiple matches for {params}")
         if not rows:
             raise NetBoxError(f"NetBox has no {label} matching {params}. "
                               "Create it in NetBox first (see README), then re-run.")
@@ -302,13 +341,17 @@ class NetBox:
     # ---------------- writes (apply mode only) ----------------
 
     def _api_post(self, path, payload):
-        r = self.session.post(f"{self.url}/api{path}", json=payload, timeout=60)
+        if not self.apply or self.mode != "api":
+            raise NetBoxError("Write blocked: explicit apply mode required")
+        r = self.session.post(f"{self.url}/api{path}", json=payload, timeout=(10, 60), allow_redirects=False)
         if r.status_code not in (200, 201):
             raise NetBoxError(f"POST {path} -> HTTP {r.status_code}: {r.text[:300]}")
         return r.json()
 
     def _api_patch(self, path, payload):
-        r = self.session.patch(f"{self.url}/api{path}", json=payload, timeout=60)
+        if not self.apply or self.mode != "api":
+            raise NetBoxError("Write blocked: explicit apply mode required")
+        r = self.session.patch(f"{self.url}/api{path}", json=payload, timeout=(10, 60), allow_redirects=False)
         if r.status_code not in (200, 201):
             raise NetBoxError(f"PATCH {path} -> HTTP {r.status_code}: {r.text[:300]}")
         return r.json()
@@ -319,6 +362,8 @@ class NetBox:
 
     def _find_device_id(self, name):
         rows = self._api_get_all("/dcim/devices/", {"name": name})
+        if len(rows) > 1:
+            raise NetBoxError("Ambiguous device name; use a unique NetBox device")
         return rows[0]["id"] if rows else None
 
     def create_device(self, cand):
@@ -329,6 +374,11 @@ class NetBox:
         """
         if self.mode != "api":
             raise NetBoxError("Writes need API mode (NETBOX_API_TOKEN). Snapshot mode is read-only.")
+        if self.find_existing(serial=cand.get("serial"), mac=cand.get("mac"), name=cand.get("name")):
+            raise NetBoxError("Candidate identity already exists; review before adding")
+        ip = (cand.get("ip") or "").split("/")[0]
+        if ip and ip in self.by_ip:
+            raise NetBoxError("Candidate IP already belongs to another recorded device")
         dev = self._api_post("/dcim/devices/", {
             "name": cand["name"],
             "device_type": self.type_id(cand["type_model"]),
@@ -384,7 +434,7 @@ class NetBox:
                              "ip": cand.get("ip", "")})
         self._index_devices()
         if cand.get("mac"):
-            self.by_mac[norm_mac(cand["mac"])] = cand["name"]
+            self._record_mac(cand["mac"], cand["name"])
         return dev_id
 
 
