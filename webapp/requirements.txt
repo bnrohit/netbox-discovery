@@ -4,4 +4,4 @@ waitress>=3.0
 gunicorn>=21.2
 paramiko>=3.4
 requests>=2.28
-openpyxl>=3.1
+openpyxl>=3.1.5
