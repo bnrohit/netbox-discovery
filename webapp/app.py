@@ -51,6 +51,7 @@ RUNS_DIR.mkdir(exist_ok=True)
 
 COLLECTORS = {
     "meraki":   {"title": "Meraki switches & APs",    "script": "discover_meraki.py"},
+    "xiq": {"title": "ExtremeCloud IQ APs", "script": "discover_xiq.py"},
     "cameras":  {"title": "IP cameras",               "script": "discover_cameras.py"},
     "phones":   {"title": "Cisco phones & ATAs",      "script": "discover_phones.py"},
     "speakers": {"title": "Axis speakers / paging",   "script": "discover_speakers.py"},
@@ -84,7 +85,7 @@ MIN_PASSWORD = 10
 # the page shows Set / Not set plus who/when last changed them, never a value.
 SETTINGS = [
     ("MERAKI_API_KEY", "Meraki API key", True),
-    ("XIQ_API_TOKEN", "ExtremeCloud IQ API token (future collector)", True),
+    ("XIQ_API_TOKEN", "ExtremeCloud IQ API token (AP inventory)", True),
     ("NETBOX_API_TOKEN", "NetBox API token (enables Add / room writes / photo uploads)", True),
     ("CISCO_NWADMIN_USERNAME", "Cisco device login - username (nwadmin class)", False),
     ("CISCO_NWADMIN_PASSWORD", "Cisco device login - password (nwadmin class)", True),
@@ -441,6 +442,8 @@ def collector_population(state, collector):
         return [d for d in devs
                 if (d.get("mfr") or "").lower() == "meraki"
                 or (d.get("type") or "").startswith(("Meraki", "MS", "MR"))]
+    if collector == "xiq":
+        return [d for d in devs if d.get("role") == "access-point" and any(v in (d.get("mfr") or "").lower() for v in ("extreme", "aerohive"))]
     roles = COLLECTOR_ROLES.get(collector) or set()
     return [d for d in devs if d.get("role") in roles]
 
@@ -1117,6 +1120,13 @@ def change_password():
 # pages: home / excel / reconciliation / conflicts / coverage
 # ---------------------------------------------------------------------------
 
+def snapshot_warning(data):
+    if not data:
+        return ""
+    issues = ["%s: %s%s" % (name, info["status"], (" (%s hours)" % info["age_hours"]) if info["age_hours"] is not None else "") for name, info in data.get("snapshot_health", {}).items() if info["status"] != "fresh"]
+    return "<div class='banner warn'><b>Snapshot evidence warning:</b> %s. Refresh exports before applying changes. File age is not device poll age.</div>" % esc("; ".join(issues)) if issues else ""
+
+
 def source_badges(collector, state):
     """Per-collector freshness: what feeds it + NetBox data liveness."""
     badges = []
@@ -1134,12 +1144,10 @@ def source_badges(collector, state):
         else:
             badges.append("<span class='badge blocked'>Meraki API: key not "
                           "configured</span>")
+    elif collector == "xiq":
+        badges.append("<span class='badge'>XIQ: %s</span>" % ("configured; scan to verify" if env_value("XIQ_API_TOKEN") else "token not configured"))
     else:
-        lt = ""
-        if state:
-            lt = state["snapshot_times"].get("nb_devices.jsonl", "")
-        badges.append("<span class='badge snap'>LibreNMS evidence: snapshot "
-                      "%s</span>" % esc(lt))
+        badges.append("<span class='badge'>LibreNMS: see Coverage for evidence age</span>")
         if collector == "phones":
             badges.append("<span class='badge live'>CUCM TFTP: checked live "
                           "at scan time</span>")
@@ -1152,6 +1160,7 @@ def index():
     tok = token_configured()
     state = get_state()
     parts = [HEAD, topbar()]
+    parts.append(snapshot_warning(state))
     parts.append("<div class='card'><h2>Start here</h2><p>Find recorded devices, review evidence coverage and resolve conflicts before writing to NetBox.</p><p><a href='%s'>Inventory explorer</a> · <a href='%s'>Coverage</a> · <a href='%s'>Conflicts</a></p></div>" % (url_for("inventory"), url_for("coverage"), url_for("conflicts")))
     if tok:
         parts.append("<div class='banner ok'><b>Live mode.</b> A NetBox API "
@@ -1166,7 +1175,7 @@ def index():
     parts.append("<div class='card'><h2>Run everything</h2>"
                  "<form method='post' action='%s' style='display:inline'>"
                  "<button type='submit'>Scan all</button></form>"
-                 "<span class='small'>Dry-run of all four collectors, one "
+                 "<span class='small'>Dry-run of configured collectors, one "
                  "after another. Writes nothing.</span></div>"
                  % url_for("scan_all"))
     for key, meta in COLLECTORS.items():
@@ -1181,6 +1190,8 @@ def index():
                                                 s["new"], s["skipped"],
                                                 s["errors"]))
         note = ""
+        if key == "xiq" and not env_value("XIQ_API_TOKEN"):
+            note = "<p class='small'>Configure a read-only XIQ token in Admin before scanning.</p>"
         if key == "meraki" and not meraki_configured():
             note = ("<p class='small'>Note: no Meraki API key is configured "
                     "yet, so this scan will report that and stop - the "
@@ -1247,7 +1258,7 @@ def scan(collector):
 @app.route("/scan_all", methods=["POST"])
 @login_required
 def scan_all():
-    return _start_or_flash("scan", list(COLLECTORS.keys()))
+    return _start_or_flash("scan", [key for key in COLLECTORS if key != "xiq" or env_value("XIQ_API_TOKEN")])
 
 
 @app.route("/apply/<collector>", methods=["POST"])
@@ -1517,7 +1528,7 @@ def reconciliation():
         pop = collector_population(state, key)
         xl_count = "-"
         if info:
-            if key == "meraki":
+            if key in ("meraki", "xiq"):
                 xl_count = sum(1 for n in xl_names
                                if n in {d["name"] for d in pop})
             else:
@@ -1590,6 +1601,7 @@ def coverage():
                      + TAIL)
         return render_template_string("".join(parts))
     lt = ld["snapshot_times"]
+    parts.extend([snapshot_warning(state), snapshot_warning(ld)])
     rows = []
 
     def row(name, status, badge, fresh, count, note):
@@ -1606,14 +1618,14 @@ def coverage():
          len(collector_population(state, "meraki"))),
         "Live once the API key is set (Admin page)."
         if not meraki_configured() else "Live Dashboard data.")
-    row("ExtremeCloud IQ API (APs)", "BLOCKED", "blocked", "-",
-        "%d access points in NetBox" % state["role_counts"].get(
-            "access-point", 0),
-        "Developer token is dead (standing gap). Re-seed it and paste the "
-        "new token on the Admin page; until then APs are covered via "
-        "Meraki/LibreNMS evidence only.")
-    row("LibreNMS - FDB / ARP / LLDP-CDP", "FEEDING", "snap",
-        "snapshot " + lt.get("lnms_fdb.json", ""),
+    xiq_last = last_scan("xiq")
+    xiq_ready = bool(env_value("XIQ_API_TOKEN"))
+    row("ExtremeCloud IQ API (APs)", "CONFIGURED" if xiq_ready else "BLOCKED",
+        "snap" if xiq_ready else "blocked", xiq_last.get("ts", "") if xiq_last else "not scanned",
+        "%d Extreme/Aerohive APs in NetBox" % len(collector_population(state, "xiq")),
+        "Run the XIQ collector to verify token and enumerate APs. Configured is not proof of connectivity.")
+    row("LibreNMS - FDB / ARP / LLDP-CDP", "SNAPSHOT" if ld["mode"] == "snapshot" else "API", "snap",
+        "snapshot " + lt.get("lnms_fdb.json", "") if ld["mode"] == "snapshot" else "API response; poll age unknown",
         "%d devices, %d FDB rows, %d ARP rows, %d links"
         % (ld["counts"]["devices"], ld["counts"]["fdb"],
            ld["counts"]["arp"], ld["counts"]["links"]),
@@ -1626,12 +1638,12 @@ def coverage():
     row("CUCM TFTP / CDP (phones)", "FEEDING", "live", "live at scan time",
         "%d voice devices in NetBox" % state["role_counts"].get("voice", 0),
         "CDP neighbors via LibreNMS + live TFTP config checks.")
-    row("Camera enumeration (VLAN 16)", "FEEDING", "snap",
+    row("Camera enumeration", "FEEDING", "snap",
         "snapshot " + lt.get("lnms_fdb.json", ""),
         "%d security devices in NetBox"
         % state["role_counts"].get("security", 0),
         "FDB + ARP on the camera VLANs, Aiphone/Verkada exclusions applied.")
-    row("Speaker enumeration (VLAN 18 Axis)", "FEEDING", "snap",
+    row("Speaker enumeration (Axis)", "FEEDING", "snap",
         "snapshot " + lt.get("lnms_fdb.json", ""),
         "%d paging devices in NetBox"
         % state["role_counts"].get("intercom-paging", 0),
@@ -1734,18 +1746,26 @@ def lldp_page():
 
 # Example scan ranges - replace with your own networks. Site ranges are
 # appended automatically from the learned addressing plan when available.
-NMAP_RANGES = [
-    ("192.0.2.0/24", "Example server VLAN"),
-    ("198.51.100.0/24", "Example voice VLAN"),
-]
+def configured_scan_ranges():
+    ranges = []
+    for raw in env_value("NMAP_RANGES").split(","):
+        if not raw.strip():
+            continue
+        try:
+            net = ipaddress.ip_network(raw.strip(), strict=True)
+            if net.version == 4 and net.prefixlen >= 16 and any(net.subnet_of(ipaddress.ip_network(r)) for r in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+                ranges.append((str(net), "Configured network"))
+        except ValueError:
+            continue
+    return ranges
 
 
 @app.route("/nmap", methods=["GET"])
 @login_required
 def nmap_page():
     state = get_state()
-    ranges = list(NMAP_RANGES)
-    if state:
+    ranges = configured_scan_ranges()
+    if state and not state.get("configured_site_map") and not ranges:
         for octet, site in sorted(state["octet_sites"].items(),
                                   key=lambda kv: kv[1]):
             ranges.append(("10.%s.0.0/16" % octet,
@@ -1763,7 +1783,7 @@ def nmap_page():
     body = (HEAD + topbar() + "<h2>nmap subnet discovery</h2>" + last +
             "<div class='card'><form method='post' action='%s'>"
             "<p>Range<br><select name='target'>%s</select></p>"
-            "<p>or custom CIDR (10.x only, /16 or smaller)<br>"
+            "<p>or custom RFC1918 CIDR (/16 or smaller)<br>"
             "<input type='text' name='custom' placeholder='192.168.18.0/24'></p>"
             "<p>Profile<br><select name='profile'>"
             "<option value='ping'>Host discovery only (-sn, gentlest)</option>"
