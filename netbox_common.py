@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import sys
+from urllib.parse import urljoin, urlsplit
 from pathlib import Path
 
 import requests
@@ -144,8 +145,19 @@ class NetBox:
         out, url = [], f"{self.url}/api{path}"
         params = dict(params or {})
         params.setdefault("limit", 200)
+        seen = set()
+        base = urlsplit(self.url)
         while url:
-            r = self.session.get(url, params=params, timeout=60)
+            url = urljoin(self.url + "/", url)
+            parsed = urlsplit(url)
+            if (parsed.scheme, parsed.netloc) != (base.scheme, base.netloc):
+                raise NetBoxError("Refusing cross-origin NetBox pagination")
+            if url in seen:
+                raise NetBoxError("NetBox pagination loop detected")
+            seen.add(url)
+            r = self.session.get(url, params=params, timeout=(10, 60), allow_redirects=False)
+            if 300 <= r.status_code < 400:
+                raise NetBoxError("Unexpected NetBox API redirect; check NETBOX_URL")
             if r.status_code == 403:
                 raise NetBoxError(
                     "NetBox API returned 403 - the token is missing or has no "
@@ -284,6 +296,8 @@ class NetBox:
         if kind in self._resolver_cache:
             return self._resolver_cache[kind]
         rows = self._api_get_all(path, params)
+        if len(rows) > 1:
+            raise NetBoxError(f"Ambiguous {label}: multiple matches for {params}")
         if not rows:
             raise NetBoxError(f"NetBox has no {label} matching {params}. "
                               "Create it in NetBox first (see README), then re-run.")
@@ -302,13 +316,17 @@ class NetBox:
     # ---------------- writes (apply mode only) ----------------
 
     def _api_post(self, path, payload):
-        r = self.session.post(f"{self.url}/api{path}", json=payload, timeout=60)
+        if not self.apply or self.mode != "api":
+            raise NetBoxError("Write blocked: explicit apply mode required")
+        r = self.session.post(f"{self.url}/api{path}", json=payload, timeout=(10, 60), allow_redirects=False)
         if r.status_code not in (200, 201):
             raise NetBoxError(f"POST {path} -> HTTP {r.status_code}: {r.text[:300]}")
         return r.json()
 
     def _api_patch(self, path, payload):
-        r = self.session.patch(f"{self.url}/api{path}", json=payload, timeout=60)
+        if not self.apply or self.mode != "api":
+            raise NetBoxError("Write blocked: explicit apply mode required")
+        r = self.session.patch(f"{self.url}/api{path}", json=payload, timeout=(10, 60), allow_redirects=False)
         if r.status_code not in (200, 201):
             raise NetBoxError(f"PATCH {path} -> HTTP {r.status_code}: {r.text[:300]}")
         return r.json()
@@ -319,6 +337,8 @@ class NetBox:
 
     def _find_device_id(self, name):
         rows = self._api_get_all("/dcim/devices/", {"name": name})
+        if len(rows) > 1:
+            raise NetBoxError("Ambiguous device name; use a unique NetBox device")
         return rows[0]["id"] if rows else None
 
     def create_device(self, cand):
@@ -329,6 +349,11 @@ class NetBox:
         """
         if self.mode != "api":
             raise NetBoxError("Writes need API mode (NETBOX_API_TOKEN). Snapshot mode is read-only.")
+        if self.find_existing(serial=cand.get("serial"), mac=cand.get("mac"), name=cand.get("name")):
+            raise NetBoxError("Candidate identity already exists; review before adding")
+        ip = (cand.get("ip") or "").split("/")[0]
+        if ip and ip in self.by_ip:
+            raise NetBoxError("Candidate IP already belongs to another recorded device")
         dev = self._api_post("/dcim/devices/", {
             "name": cand["name"],
             "device_type": self.type_id(cand["type_model"]),
