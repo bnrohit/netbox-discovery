@@ -5,7 +5,7 @@ excel_verified.py - build the register workbook from a FRESH LIVE PASS
 
 Live evidence assembled here (all reachable from the app host):
   * LibreNMS polled tables (FDB / ARP / LLDP-CDP) - snapshot files, whose
-    mtimes are the poll freshness and are printed on the Sources sheet.
+    mtimes are export-age proxies and are printed on the Sources sheet.
   * CUCM TFTP over HTTP - queried live at run time for phone verification.
   * nmap ARP/ping sweep of the app host's local subnet -
     live at run time, host-alive evidence for the server range.
@@ -113,7 +113,8 @@ def main():
     speaker_vlan = vlan("SPEAKER_VLAN", 18)
     voice_vlan = vlan("VOICE_VLAN", 18)
     snapshot_health = snapshot_report(ln.snapdir, ("lnms_devices.json", "lnms_ports.json", "lnms_fdb.json", "lnms_arp.json", "lnms_links.json")) if ln.mode == "snapshot" else {}
-    if any(v["status"] != "fresh" for v in snapshot_health.values()):
+    stale_evidence = any(v["status"] != "fresh" for v in snapshot_health.values())
+    if stale_evidence:
         log.warning("Stale or missing LibreNMS exports: workbook evidence is not current")
     sites = SiteResolver(nb, ln)
     state = nbdata.build_state()
@@ -132,7 +133,7 @@ def main():
     def match(mac="", ip="", name=""):
         m = norm_mac(mac)
         if m and m in nb_by_mac_full:
-            return nb_by_mac_full[m][0]
+            return nb_by_mac_full[m][0] if len(nb_by_mac_full[m]) == 1 else None
         if ip and ip in nb_by_ip:
             return nb_by_name.get(nb_by_ip[ip].lower())
         if name and name.lower() in nb_by_name:
@@ -325,15 +326,13 @@ def main():
         seen = any(m in live_keys_mac for m in macs) or \
             (d["ip"] and (d["ip"] in arp_ips or d["ip"] in nmap_by_ip))
         if not seen:
-            diffs.append({"kind": "In NetBox but not seen live",
+            diffs.append({"kind": "Not observed in available evidence",
                           "cls": d["role"], "name": d["name"],
                           "mac": ", ".join(d["macs"]), "ip": d["ip"],
                           "nb_site": d["site"], "live_site": "",
                           "nb_feed": "", "live_feed": "",
-                          "detail": "Absent from LibreNMS FDB and ARP and "
-                                    "LLDP (2+ independent sources) in the "
-                                    "latest poll - verify in the field before "
-                                    "calling it not-live."})
+                          "detail": ("Stale or missing export evidence; no offline conclusion." if stale_evidence else
+                                     "Not observed in available FDB/ARP and local sweep data; source coverage and polling age may vary. Verify in field.")})
 
     # wrong-name checks for matched phones
     for e in live:
@@ -372,6 +371,8 @@ def main():
     for col, w in enumerate([38, 14, 18, 18], start=1):
         ws.column_dimensions[get_column_letter(col)].width = w
 
+    if stale_evidence:
+        ws.append(["WARNING: stale or missing LibreNMS exports; see Sources. Do not infer offline status."])
     src = wb.create_sheet("Sources")
     src.append(["Source", "Status", "Freshness", "What it contributed", "Notes"])
     for cell in src[1]:
@@ -390,9 +391,9 @@ def main():
          "%d TFTP verifications" % checked, "Config-file existence check per candidate MAC."],
         ["nmap sweep %s" % args.nmap_target, "FEEDING", "live at %s" % ts,
          "%d hosts up" % len(nmap_hosts), "ARP/ping sweep (-sn -T3), host-alive evidence."],
-        ["Meraki API", "BLOCKED" if not os.environ.get("MERAKI_API_KEY") else "FEEDING",
+        ["Meraki API", "NOT CHECKED",
          "-", "-", "API key not configured (Admin page) - Meraki fleet not live-checked."
-         if not os.environ.get("MERAKI_API_KEY") else "Live Dashboard data."],
+         if not os.environ.get("MERAKI_API_KEY") else "Token configured; this workbook does not query Meraki."],
         ["ExtremeCloud IQ API", "BLOCKED", "-", "-",
          "XIQ collector is separate; AP fleet not checked by this workbook."],
         ["NetBox (placement reference)", "FEEDING" if nb.mode == "api" else "SNAPSHOT",
