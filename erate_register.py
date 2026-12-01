@@ -205,7 +205,8 @@ def librenms_evidence(rows, devices, now, max_age):
     return {k: v[0] for k, v in by_id.items() if len(v) == 1}
 
 
-def collect(nb, evidence, cloud, now, max_age, recorded=False, poll_rows=()):
+def collect(nb, evidence, cloud, now, max_age, recorded=False, poll_rows=(), catalog=None):
+    catalog = catalog or {}
     excluded_sites = {x.strip().casefold() for x in os.environ.get("REGISTER_EXCLUDED_SITES", "test-site").split(",") if x.strip()}
     mac_by_name = defaultdict(set)
     for mac, owners in nb.mac_owners.items():
@@ -250,9 +251,17 @@ def collect(nb, evidence, cloud, now, max_age, recorded=False, poll_rows=()):
         closet = closet_name(d)
         cf = d.get("custom_fields") or {}
         power_source = cf.get("power_source") or d.get("power_source") or ""
+        max_source = cf.get("max_power_source") or power_source
+        ups_source = cf.get("ups_capacity_source") or power_source
+        model_key = (str(d.get("mfr") or "").strip().casefold(), str(d.get("type") or "").strip().casefold())
+        model = catalog.get(model_key, {})
         # Missing provenance means unknown, not zero. UPS nameplate is capacity.
         power = number(cf.get("power_w", d.get("power_w"))) if power_source else None
-        max_power = number(cf.get("max_power_w", d.get("max_power_w"))) if power_source else None
+        max_power = number(cf.get("max_power_w", d.get("max_power_w"))) if max_source else None
+        if max_power is None and model.get("source"):
+            max_power = number(model.get("max_power_w"))
+            if max_power is not None:
+                max_source = model["source"]
         ups = "ups" in str(d.get("role") or "").lower() or "ups" in str(d.get("type") or "").lower()
         if ups:
             power = max_power = None
@@ -269,13 +278,19 @@ def collect(nb, evidence, cloud, now, max_age, recorded=False, poll_rows=()):
                 status, reason = "Not answering", "Negative observation; not proof of removal"
             elif cloud_data:
                 status, reason = "Not answering", "XIQ reports not connected; not proof of removal"
+        rating = number(cf.get("ups_capacity_w", d.get("ups_capacity_w"))) if ups and ups_source else None
+        if ups and rating is None and model.get("source"):
+            rating = number(model.get("ups_capacity_w"))
+            if rating is not None:
+                ups_source = model["source"]
+        source_labels = [f"{label}: {source}" for label, source, value in (("Load", power_source, power), ("Max", max_source, max_power), ("UPS rating", ups_source, rating)) if source and value is not None]
         row = dict(d, site=site, closet=closet, kind=kind, macs=", ".join(fmt_mac(m) for m in sorted(macs)),
-                   power_w=power, max_power_w=max_power, power_source=power_source,
-                   eol=cf.get("end_of_life") or d.get("end_of_life") or "",
+                   power_w=power, max_power_w=max_power, power_source="; ".join(source_labels),
+                   eol=cf.get("end_of_life") or d.get("end_of_life") or (model.get("end_of_life") if model.get("source") else "") or "",
                    firmware=(cloud_data or {}).get("firmware") or cf.get("firmware") or "",
                    verification=status, evidence_date=max((o[2] for o in obs), default=""),
                    evidence_method="; ".join(sorted({o[1] for o in obs})), reason=reason,
-                   ups_capacity_w=number(cf.get("ups_capacity_w", d.get("ups_capacity_w"))) if ups and power_source else None,
+                   ups_capacity_w=rating,
                    ups=ups)
         if not site or site.casefold() in excluded_sites or kind == "excluded":
             group = "Excluded"
@@ -439,6 +454,11 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
     summary.append(["Partition check", "PASS", "Every raw record assigned to exactly one population"])
     summary.append(["Power scope", "Known closet gear only; AP loads not added to switch loads; unknown ratings are not zero."])
     summary.append(["UPS planning", "25% editable headroom; validate redundancy, runtime, circuit loading and PoE accounting before procurement."])
+    summary.append(["Power by closet / UPS sizing", "See detailed MDF-IDF Overview; values below link to that table."])
+    summary.append(["Site", "Closet", "Gear count", "Known load W", "Known max W", "Unknown max ratings", "Planning load W"])
+    for r in range(3, overview.max_row + 1):
+        if overview.cell(r, 1).value is not None:
+            summary.append([f"='MDF-IDF Overview'!{col}{r}" for col in "ABCDEFG"])
     style(summary, school_headers, [16, 33, 16, 13, 13, 18, 14, 16, 21, 21, 22, 14])
     style(overview, [], [16, 21, 15, 18, 18, 20, 20, 20, 65])
     for row in overview.iter_rows(min_row=3, max_col=8):
@@ -460,7 +480,7 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
     src.append(["Generated UTC", now.isoformat(timespec="seconds")])
     for name, note in source_notes:
         src.append([text(name), text(note)])
-    src.append(["Power", "NetBox custom fields power_w/max_power_w/ups_capacity_w plus power_source; verify source and measurement scope."])
+    src.append(["Power", "NetBox power_w/max_power_w/ups_capacity_w plus source fields; optional exact model catalog ratings. Verify measurement scope."])
     src.append(["Removal", "Explicit disposition + written reason + two distinct independent negative sources + no current positive evidence."])
     style(src, [], [28, 100])
     # Validate group cardinality before publishing; no raw records silently disappear.
@@ -477,6 +497,21 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
                "per_role": dict(Counter(d.get("role") for g in ("School", "Access Points") for d in groups[g]))}
     Path(str(out) + ".json").write_text(json.dumps(sidecar, indent=2))
     return sidecar
+
+
+def load_catalog(path):
+    if not path:
+        return {}
+    rows = json.loads(Path(path).read_text())
+    if not isinstance(rows, list):
+        raise ValueError("Model catalog must be a list")
+    catalog = {}
+    for row in rows:
+        key = (str(row.get("manufacturer") or "").strip().casefold(), str(row.get("model") or "").strip().casefold())
+        if not all(key) or not str(row.get("source") or "").strip() or key in catalog:
+            raise ValueError("Model catalog requires unique manufacturer/model and source")
+        catalog[key] = row
+    return catalog
 
 
 def main():
@@ -511,7 +546,9 @@ def main():
             notes.append(("LibreNMS", "BLOCKED — API device inventory unavailable"))
     else:
         notes.append(("LibreNMS", "Not queried — recorded mode or token not configured"))
-    groups = collect(nb, evidence, cloud, now, max_age, args.recorded, polls)
+    catalog = load_catalog(os.environ.get("REGISTER_MODEL_CATALOG", ""))
+    notes.append(("Model catalog", f"{len(catalog)} exact manufacturer/model entries; ratings only, never inferred measured load"))
+    groups = collect(nb, evidence, cloud, now, max_age, args.recorded, polls, catalog)
     result = build_workbook(nb, groups, now, args.output, args.recorded, notes)
     log.info("wrote %s (%d site sheets, %d devices)", args.output, result["site_sheets"], result["devices"])
     if not args.recorded:
