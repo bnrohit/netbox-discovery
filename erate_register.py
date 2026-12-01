@@ -7,6 +7,9 @@ import math
 import os
 import re
 import sys
+from zoneinfo import ZoneInfo
+
+import requests
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,8 +23,8 @@ from discover_xiq import list_devices
 HEADERS = ["Name", "Role", "Model", "Serial", "IP Address", "MAC", "Closet",
            "Power (W)", "Max Power (W)", "End of Life", "Firmware",
            "Verification", "Evidence date (UTC)", "Method / source",
-           "Power source", "NetBox ID", "Reason", "UPS capacity (W)"]
-WIDTHS = [29, 19, 28, 20, 18, 22, 18, 15, 17, 18, 18, 22, 25, 44, 36, 13, 46, 19]
+           "Power source", "NetBox ID", "Reason", "UPS capacity (W)", "Site"]
+WIDTHS = [29, 19, 28, 20, 18, 22, 18, 15, 17, 18, 18, 22, 25, 44, 36, 13, 46, 19, 18]
 CLOSET_ROLES = {"switch", "router", "firewall", "ups", "power-ups", "server",
                 "storage", "wireless-controller", "network-controller"}
 AP_ROLES = {"access-point", "wireless-ap"}
@@ -152,7 +155,55 @@ def xiq_evidence(rows, devices, mac_by_id, now):
     return {k: v for k, v in output.items() if k not in conflicted}
 
 
-def collect(nb, evidence, cloud, now, max_age, recorded=False):
+def fetch_librenms_devices():
+    url = os.environ.get("LIBRENMS_URL", "").rstrip("/")
+    if not url.startswith("https://"):
+        raise ValueError("LibreNMS register evidence requires HTTPS")
+    response = requests.get(url + "/api/v0/devices",
+                            headers={"X-Auth-Token": os.environ["LIBRENMS_API_TOKEN"]},
+                            verify=os.environ.get("LIBRENMS_CA_BUNDLE") or True,
+                            timeout=(10, 90), allow_redirects=False)
+    if response.status_code != 200:
+        raise ValueError("LibreNMS API returned non-success status")
+    rows = response.json().get("devices")
+    if not isinstance(rows, list):
+        raise ValueError("LibreNMS devices response invalid")
+    return rows
+
+
+def librenms_evidence(rows, devices, now, max_age):
+    """Fresh poll timestamp, unique serial and matching name/IP where available."""
+    serials = defaultdict(list)
+    for d in devices:
+        if d.get("serial"):
+            serials[str(d["serial"]).strip().upper()].append(d)
+    by_id = defaultdict(list)
+    tz_name = os.environ.get("REGISTER_LIBRENMS_TIMEZONE", "")
+    for row in rows:
+        serial = str(row.get("serial") or "").strip().upper()
+        if not serial or serial in {"UNKNOWN", "N/A", "NONE"} or len(serials.get(serial, [])) != 1:
+            continue
+        d = serials[serial][0]
+        host = str(row.get("sysName") or row.get("hostname") or "").split(".")[0].casefold()
+        name = str(d.get("name") or "").split(".")[0].casefold()
+        if not host or host != name:
+            continue
+        stamp = row.get("last_polled")
+        if stamp and tz_name:
+            try:
+                dt = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    stamp = dt.replace(tzinfo=ZoneInfo(tz_name)).isoformat()
+            except (ValueError, KeyError):
+                continue
+        date = observed(stamp, now, max_age)
+        status = row.get("status")
+        if date and status in (0, 1, "0", "1") and str(row.get("disabled", 0)) in ("0", "False"):
+            by_id[str(d["id"])].append(("up" if str(status) == "1" else "down", "LibreNMS API — last poll", date))
+    return {k: v[0] for k, v in by_id.items() if len(v) == 1}
+
+
+def collect(nb, evidence, cloud, now, max_age, recorded=False, poll_rows=()):
     excluded_sites = {x.strip().casefold() for x in os.environ.get("REGISTER_EXCLUDED_SITES", "test-site").split(",") if x.strip()}
     mac_by_name = defaultdict(set)
     for mac, owners in nb.mac_owners.items():
@@ -162,6 +213,7 @@ def collect(nb, evidence, cloud, now, max_age, recorded=False):
     ids = Counter(str(d.get("id")) for d in nb.devices)
     mac_by_id = {str(d.get("id")): mac_by_name[d.get("name")] for d in nb.devices}
     cloud_by_id = xiq_evidence(cloud, nb.devices, mac_by_id, now)
+    poll_by_id = librenms_evidence(poll_rows, nb.devices, now, max_age)
     groups = defaultdict(list)
     for d in nb.devices:
         key = str(d.get("id"))
@@ -175,9 +227,11 @@ def collect(nb, evidence, cloud, now, max_age, recorded=False):
                 source = str(item.get("source") or "").strip()
                 if date and source and item.get("result") in ("up", "down"):
                     obs.append((item["result"], source, date))
+        if key in poll_by_id:
+            obs.append(poll_by_id[key])
         cloud_data = cloud_by_id.get(key)
-        if cloud_data and cloud_data["connected"]:
-            obs.append(("up", "ExtremeCloud IQ API — connected", cloud_data["date"]))
+        if cloud_data:
+            obs.append(("up" if cloud_data["connected"] else "down", "ExtremeCloud IQ API — connection flag", cloud_data["date"]))
         up = [o for o in obs if o[0] == "up"]
         down = [o for o in obs if o[0] == "down"]
         # Independence is explicitly attested in the curated evidence input.
@@ -246,7 +300,7 @@ def row_values(d):
             text(d.get("ip")), text(d["macs"]), text(d["closet"]), d["power_w"], d["max_power_w"],
             text(d["eol"]), text(d["firmware"]), text(d["verification"]), text(d["evidence_date"]),
             text(d["evidence_method"]), text(d["power_source"]), text(d.get("id")), text(d["reason"]),
-            d["ups_capacity_w"]]
+            d["ups_capacity_w"], text(d["site"])]
 
 
 def style(ws, headers, widths):
@@ -276,7 +330,7 @@ def add_table(wb, title, rows, note):
     for d in rows:
         ws.append(row_values(d))
     style(ws, HEADERS, WIDTHS)
-    ws.auto_filter.ref = f"A2:R{ws.max_row}"
+    ws.auto_filter.ref = f"A2:S{ws.max_row}"
     return ws
 
 
@@ -308,12 +362,11 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
     summary.append(school_headers)
     overview.append(["Closet power and UPS planning — incomplete ratings are not sizing approval"])
     overview.append(["Site", "Closet", "Gear count", "Known load W", "Known max W", "Unknown max ratings",
-                     "Planning load W", "UPS capacity W", "Sizing status"])
-    all_sites = sorted(set(site_names) | {d["site"] for g in groups.values() for d in g if d["site"]})
+                     "Planning load W", "Installed UPS ratings sum W", "Sizing status"])
     included = {d["site"] for g in groups if g != "Excluded" for d in groups[g]}
     # Exclude empty and test sites from school pages; retain every excluded row separately.
     site_refs = {}
-    for site in sorted(included):
+    for site in sorted(by_site):
         rows = by_site[site]
         ws = wb.create_sheet(safe_sheet(wb, site.upper()))
         ws.append([text(site_names.get(site, site)) + " — closet infrastructure"])
@@ -354,7 +407,7 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
     overview.column_dimensions["K"].width = 22
     for site in sorted(included):
         rows = by_site[site]
-        title, subtotals = site_refs[site]
+        title, subtotals = site_refs.get(site, ("", []))
         def total(col):
             return "=SUM(" + ",".join(f"'{title}'!{col}{i}" for i in subtotals) + ")" if subtotals else 0
         summary.append([text(site), text(site_names.get(site, site)), len(rows),
@@ -391,7 +444,7 @@ def build_workbook(nb, groups, now, output, recorded=False, source_notes=()):
     os.replace(tmp, out)
     included_count = sum(len(groups[g]) for g in ("School", "Access Points", "Endpoints"))
     sidecar = {"register_schema": 1, "mode": "recorded" if recorded else "verified",
-               "devices": included_count, "raw_devices": len(nb.devices), "site_sheets": len(included),
+               "devices": included_count, "raw_devices": len(nb.devices), "site_sheets": len(site_refs),
                "closets": sum(len(x[1]) for x in site_refs.values()),
                "population": {g: len(groups[g]) for g in ("School", "Access Points", "Endpoints", "Not answering", "Removed", "Needs review", "Excluded")},
                "names": [d.get("name") for g in ("School", "Access Points", "Endpoints") for d in groups[g]],
@@ -423,7 +476,16 @@ def main():
             notes.append(("ExtremeCloud IQ", "BLOCKED — API enumeration failed; no cloud proof used"))
     else:
         notes.append(("ExtremeCloud IQ", "Not queried — recorded mode or token not configured"))
-    groups = collect(nb, evidence, cloud, now, max_age, args.recorded)
+    polls = []
+    if not args.recorded and os.environ.get("LIBRENMS_API_TOKEN"):
+        try:
+            polls = fetch_librenms_devices()
+            notes.append(("LibreNMS", f"API inventory fetched: {len(polls)} records; current status requires fresh identity-matched poll"))
+        except Exception:
+            notes.append(("LibreNMS", "BLOCKED — API device inventory unavailable"))
+    else:
+        notes.append(("LibreNMS", "Not queried — recorded mode or token not configured"))
+    groups = collect(nb, evidence, cloud, now, max_age, args.recorded, polls)
     result = build_workbook(nb, groups, now, args.output, args.recorded, notes)
     log.info("wrote %s (%d site sheets, %d devices)", args.output, result["site_sheets"], result["devices"])
     if not args.recorded:
