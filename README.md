@@ -1,5 +1,9 @@
 # NetBox Discovery
 
+[![Discovery validation](https://github.com/bnrohit/netbox-discovery/actions/workflows/ci.yml/badge.svg)](https://github.com/bnrohit/netbox-discovery/actions/workflows/ci.yml)
+
+**Evidence-driven network inventory and safe NetBox reconciliation for multi-vendor networks.** Python · Flask · LibreNMS · Meraki · ExtremeCloud IQ · NetBox.
+
 **Find every device on your network, prove where it lives, and keep NetBox honest — from one web app your whole team can run.**
 
 NetBox Discovery is a set of discovery collectors plus a small Flask web app that sits next to a [NetBox](https://netbox.dev) instance. It pulls evidence from the sources you already have — the Meraki Dashboard API, LibreNMS (FDB / ARP / LLDP-CDP tables), CUCM TFTP for Cisco phones, nmap sweeps, and direct device logins — merges it into one record per device, and reconciles it against NetBox. What is missing can be added to NetBox with one click; what disagrees is reported as a conflict, never silently "fixed". Two Excel register exports (as-recorded and live-verified) are built in.
@@ -17,6 +21,8 @@ NetBox Discovery is a set of discovery collectors plus a small Flask web app tha
 - **Validation:** run `python -m unittest discover -s tests -v` after installing both requirements files. CI checks Python 3.11/3.12, dependency consistency and known vulnerabilities. Hardware/API integration still needs staging validation.
 
 ## Features
+
+- **ExtremeCloud IQ AP collector** — paginated AP enumeration, bounded retry for rate limits and transient HTTP errors, and merge-only creation of proven identities. Run `python discover_xiq.py` first (dry-run).
 
 - **Find → login → info pipeline (Deep Scan).** For a site or a subnet: devices are *found* (LLDP/CDP + nmap + API collectors), then the app *logs in* with the credential class that fits the device (Cisco IOS, legacy Cisco, Linux) — one attempt per device — and *pulls info* (hostname, model, serial, OS version, uptime). Everything merges into a single record per device. A device that refuses login stays in the results with the outcome stated; it is never dropped.
 - **Collectors** for Meraki switches/APs, IP cameras, Cisco phones & ATAs, and Axis speakers/paging — all dry-run by default, `--apply` to write.
@@ -108,7 +114,7 @@ Open http://127.0.0.1:8080, log in with a temporary password (you will be forced
 | `HQ_SITE_SLUG` | web app | HQ site slug for the Conflicts view (default `NOC`). |
 | `MERAKI_API_KEY` | Meraki collector | Dashboard API key (read-only is enough). |
 | `MERAKI_ORG_ID` | Meraki collector | Your Meraki organization id. |
-| `XIQ_API_TOKEN` | web app | ExtremeCloud IQ token (future collector). |
+| `XIQ_API_TOKEN` | XIQ collector, web app | Read-only ExtremeCloud IQ bearer token. |
 | `LIBRENMS_URL` / `LIBRENMS_API_TOKEN` | scripts, web app | Token optional; snapshots used without it. |
 | `TFTP_SERVERS` | phone collector | Comma-separated CUCM TFTP addresses (HTTP :6970, no credentials). |
 | `CISCO_NWADMIN_USERNAME` / `CISCO_NWADMIN_PASSWORD` | web app | Current Cisco IOS login class. |
@@ -118,7 +124,7 @@ Open http://127.0.0.1:8080, log in with a temporary password (you will be forced
 
 Environment variables of the same names override `.env`. Everything in `.env` can also be managed from the Admin page.
 
-Deployment-specific constants you may want to adjust in code: camera/speaker VLAN ids (16/18) and `NON_CAMERA_PREFIXES` (core/HQ ranges that are never camera space) in `discover_cameras.py` / `webapp/excel_verified.py`, and the example scan ranges (`NMAP_RANGES`) in `webapp/app.py`.
+Deployment policy is now configured in `.env`, without editing collector code. See [Deployment policy and staging checklist](docs/DEPLOYMENT.md) for settings, migration and XIQ instructions.
 
 ## Security model
 
@@ -132,11 +138,11 @@ Deployment-specific constants you may want to adjust in code: camera/speaker VLA
 
 ## Roadmap & limitations
 
-- The addressing-plan site inference assumes sites keyed by the second IP octet within `10.0.0.0/8` (learned from your own NetBox data); other addressing schemes fall back to switch-site and hostname evidence.
+- An explicit `SITE_CIDR_MAP` supports arbitrary IPv4/IPv6 site networks, with longest-prefix matching; without it, legacy 10.x second-octet inference remains.
 - Subnet scans (nmap / Deep Scan) accept RFC1918 ranges of /16 or smaller.
-- The ExtremeCloud IQ collector is stubbed at the Admin-page level (token storage + coverage reporting); the AP collector itself is future work.
+- ExtremeCloud IQ AP inventory is available via the XIQ collector; live tenant validation is required before enabling apply.
 - Direct switch SSH is not used as a bulk evidence source — LLDP/FDB/ARP ride LibreNMS polls by design; per-device logins do use SSH (with a legacy-algorithm fallback for old IOS).
-- Snapshot mode is only as fresh as your snapshot exports; the UI labels every page LIVE or SNAPSHOT with the data time so nobody mistakes one for the other.
+- Snapshot exports are age-checked (24 hours by default); stale or missing required LibreNMS exports block collector apply. File mtime is not device poll time.
 
 ## License
 
