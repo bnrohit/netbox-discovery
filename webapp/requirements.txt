@@ -1,6 +1,6 @@
 Flask>=3.1
 Werkzeug>=3.1
-waitress>=3.0
+waitress>=3.0.2
 gunicorn>=21.2
 paramiko>=3.4
 requests>=2.28
